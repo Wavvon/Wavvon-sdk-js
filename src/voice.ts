@@ -176,6 +176,8 @@ export type VoiceEvent =
       eventId?: string;
       auto: boolean;
     }
+  /** A moderator removed this program from the room. The room is closed and not rejoined; joining again is allowed at once. */
+  | { type: "kicked" }
   /** The socket dropped, which ended the room on the hub; the SDK is joining again with a fresh key. */
   | { type: "rejoining" }
   /** A participant could not be given this program's key (no DH key, or a changed one), so it cannot hear it. */
@@ -725,6 +727,16 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         if (str(raw, "public_key") === this.me) {
           this._maySpeak = true;
           this.emit({ type: "talk_granted" });
+        }
+        break;
+      case "voice_kicked":
+        // The hub already dropped us: no voice_leave, and no rejoin.
+        if (str(raw, "channel_id") === this._channelId) {
+          this.inRoom = false;
+          this.link?.close();
+          this.link = undefined;
+          this.emit({ type: "kicked" });
+          this.shutdown();
         }
         break;
       case "voice_move":

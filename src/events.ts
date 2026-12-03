@@ -1,4 +1,5 @@
 import type { components } from "./generated/schema.js";
+import { HubError } from "./errors.js";
 import { backoffDelay, type RetryOptions } from "./retry.js";
 
 // ---------------------------------------------------------------------------
@@ -192,6 +193,12 @@ export class EventStream {
   private attempt = 0;
   private stopped = false;
   private _state: ConnectionState = "connecting";
+  /**
+   * Why the stream closed on its own: the hub refused a fresh login (401/403),
+   * which is what a kick, a ban or leaving the hub looks like. Undefined while
+   * running and after `close()`.
+   */
+  endedBy: HubError | undefined;
   /** Highest hub_event seq seen (or the hub's live seq at first connect). */
   lastSeq: number | undefined;
 
@@ -308,7 +315,16 @@ export class EventStream {
     if (diedBeforeHello) {
       // A refused upgrade is indistinguishable from a dropped one in the
       // browser API; a fresh session costs one login and rules out the token.
-      await this.deps.reauthenticate().catch(() => {});
+      try {
+        await this.deps.reauthenticate();
+      } catch (e) {
+        // Membership ended: reconnecting would only knock on a closed door.
+        if (e instanceof HubError && (e.status === 401 || e.status === 403)) {
+          this.endedBy = e;
+          this.close();
+          return;
+        }
+      }
     }
     void this.open();
   }

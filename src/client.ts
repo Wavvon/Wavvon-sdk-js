@@ -26,6 +26,8 @@ export interface WavvonClientOptions {
   identity?: Identity;
   /** Admits the program on an invite_only hub. */
   inviteCode?: string;
+  /** Certificates presented at every login; see `AuthenticateOptions.certifications`. */
+  certifications?: unknown[];
   retry?: RetryOptions;
   fetch?: typeof fetch;
   /** Defaults to globalThis.WebSocket (Node >= 22, browsers). */
@@ -88,6 +90,7 @@ export class WavvonClient {
       try {
         this.session = await authenticate(this.hubUrl, this.identity, {
           inviteCode: this.opts.inviteCode,
+          certifications: this.opts.certifications,
           retry: this.opts.retry,
           fetch: this.opts.fetch,
         });

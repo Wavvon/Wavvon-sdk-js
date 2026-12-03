@@ -87,6 +87,11 @@ export interface Session {
 export interface AuthenticateOptions {
   /** Needed once, on an invite_only hub, to be admitted. Ignored for members. */
   inviteCode?: string;
+  /**
+   * Certificates to present, from issuers the hub trusts, for its fast lane
+   * past the lobby and approval. The hub confirms each one with its issuer.
+   */
+  certifications?: unknown[];
   retry?: RetryOptions;
   fetch?: typeof fetch;
 }
@@ -128,6 +133,7 @@ export async function authenticate(
       signature: bytesToHex(signature),
     };
     if (opts.inviteCode !== undefined) verifyBody.invite_code = opts.inviteCode;
+    if (opts.certifications?.length) verifyBody.certifications = opts.certifications;
     return post("/auth/verify", verifyBody, signal);
   }, opts.retry);
 

@@ -16,6 +16,14 @@ type Body<P extends keyof paths, M extends "put"> = paths[P][M] extends {
 export type AppProfile = Body<"/me/app/profile", "put">;
 export type AppCommand = Body<"/me/app/commands", "put">["commands"][number];
 export type AppSubscription = Body<"/me/app/subscriptions", "put">["subscriptions"][number];
+/** One permission a program says it needs to run. A declaration only: it grants nothing. */
+export type AppNeed = components["schemas"]["AppNeed"];
+/** A declared need as the hub reports it back, with whether the program already holds it. */
+export type AppNeedStatus = components["schemas"]["AppNeedStatus"];
+/** GET /me/app. `needs` is absent on a hub without the `apps.needs` capability. */
+export type AppRegistration = Omit<components["schemas"]["AppRegistration"], "needs"> & {
+  needs?: AppNeedStatus[];
+};
 
 export type SessionState = "signed-out" | "authenticating" | "ready";
 
@@ -151,10 +159,27 @@ export class WavvonClient {
 
   // ---- app registration (apps.md §2), gated on `apps.register` ----
 
-  /** Register or replace this identity's app profile. Do it before `connect()`. */
+  /**
+   * Register or replace this identity's app profile. Do it before `connect()`.
+   *
+   * `needs` declares the permissions the program needs, so an admin sees what
+   * is missing; it grants nothing. Omitted keeps the stored list, `[]` clears
+   * it. On a hub without `apps.needs` the field is left out and the rest of
+   * the profile is still registered.
+   */
   async setAppProfile(profile: AppProfile): Promise<void> {
     await this.requireCapability("apps.register");
-    ok(await this.rest.PUT("/me/app/profile", { body: profile }));
+    const body = { ...profile };
+    if (body.needs !== undefined && !(await this.hasCapability("apps.needs"))) delete body.needs;
+    ok(await this.rest.PUT("/me/app/profile", { body }));
+  }
+
+  /** This identity's app profile and commands (GET /me/app), or undefined when none is registered. */
+  async getAppRegistration(): Promise<AppRegistration | undefined> {
+    await this.requireCapability("apps.register");
+    const res = await this.rest.GET("/me/app");
+    if (res.response.status === 404) return undefined;
+    return ok(res);
   }
 
   async setAppCommands(commands: AppCommand[]): Promise<void> {

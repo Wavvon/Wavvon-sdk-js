@@ -47,7 +47,12 @@ createServer(toNodeListener(createDispatchHandler({
   onSlashCommand: (inv) => ({ reply: { body: `you said: ${inv.args_raw}` } }),
 }))).listen(8080);
 
-await client.setAppProfile({ name: "Echo", webhook_url: "https://bot.example/hook" });
+await client.setAppProfile({
+  name: "Echo",
+  webhook_url: "https://bot.example/hook",
+  // What the program needs to run, so an admin sees what is missing. Grants nothing.
+  needs: [{ permission: "messages.send" }],
+});
 await client.setAppCommands([{ name: "echo", description: "Repeat after me" }]);
 
 const events = client.connect();
@@ -68,7 +73,8 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 | Keyset paging to the end of a list | `paginate` |
 | WebSocket events with resume after reconnect | `client.connect()` -> `EventStream` |
 | HTTP polling instead of a socket | `client.pollEvents(cursor)` |
-| App registration | `setAppProfile`, `setAppCommands`, `setAppSubscriptions` |
+| App registration | `setAppProfile`, `setAppCommands`, `setAppSubscriptions`, `getAppRegistration` |
+| Declared permission needs, read back with `held` per entry | `setAppProfile({ needs })`, `getAppRegistration()` |
 | Slash command and button webhooks | `createDispatchHandler`, `verifyDispatch` |
 | Outgoing webhook receiver | `verifyOutgoingWebhook` |
 | Invite-directory listing (find me and invite me) | `publishListing`, `unpublishListing` |
@@ -175,7 +181,8 @@ advertise throws `UnsupportedByHubError`.
 
 | Feature | Capability |
 |---|---|
-| `setAppProfile`, `setAppCommands`, `setAppSubscriptions`, embeds, game cards | `apps.register` |
+| `setAppProfile`, `setAppCommands`, `setAppSubscriptions`, `getAppRegistration`, embeds, game cards | `apps.register` |
+| `needs` in `setAppProfile` (left out, not refused, on a hub without it) | `apps.needs` |
 | `verifyDispatch` / `verifyOutgoingWebhook` (they require `X-Wavvon-Signature-V1`) | `webhooks.signedtimestamp` |
 | Paging `GET /users`, `/conversations/{id}/messages`, `/admin/reports` | `list.cursor` |
 | Paging bans, mutes, invites, pending, conversations, pins, polls | `list.cursor.lists` |

@@ -44,7 +44,7 @@ export function backoffDelay(attempt: number, opts: RetryOptions = {}, random = 
  */
 export function isTransientError(e: unknown): boolean {
   if (e instanceof WavvonError) return false;
-  // ponytail: a programming TypeError also looks like a network failure; fetch gives nothing finer.
+  // A programming TypeError also looks like a network failure; fetch gives nothing finer.
   if (e instanceof TypeError) return true;
   return (e as { name?: unknown } | null)?.name === "TimeoutError";
 }

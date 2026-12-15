@@ -1,6 +1,8 @@
 import createClient, { type Client } from "openapi-fetch";
 import { acceptDhKey, peerDhKey, publishDhKey, type DhPinStore } from "./dh.js";
-import { authenticate, identityFromSeed, type Identity, type Session } from "./auth.js";
+import { authenticate, identityFromSeed, type AuthenticateOptions, type Identity, type Session } from "./auth.js";
+import { admitFarmToken, farmAuthUrl } from "./farm.js";
+import { HubIdentityChangedError, rotationAppliesTo, type HubKeyRotation } from "./rotation.js";
 import { HubError, ReplayUnavailableError, UnsupportedByHubError } from "./errors.js";
 import { EventStream, type EventStreamOptions, type HubEvent, type WebSocketCtor } from "./events.js";
 import type { components, paths } from "./generated/schema.js";
@@ -10,7 +12,10 @@ import { fetchWithRetry, type RetryOptions } from "./retry.js";
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"]);
 import { joinVoice, type Voice } from "./voice.js";
 
-export type HubInfo = components["schemas"]["HubInfo"];
+export type HubInfo = components["schemas"]["HubInfo"] & {
+  /** Present while a key rotation's transition window is open. */
+  rotation?: HubKeyRotation | null;
+};
 type Body<P extends keyof paths, M extends "put"> = paths[P][M] extends {
   requestBody?: { content: { "application/json": infer B } };
 }
@@ -37,8 +42,40 @@ export interface WavvonClientOptions {
   identity?: Identity;
   /** Admits the program on an invite_only hub. */
   inviteCode?: string;
+  /**
+   * A session the program already holds (a stored token). The client adopts it
+   * without logging in and re-authenticates with the identity only if the hub
+   * answers 401.
+   */
+  session?: Session;
+  /**
+   * Fires with every session the client obtains by logging in (not for an
+   * adopted one), so the program can persist the new token.
+   */
+  onSession?: (session: Session) => void;
   /** Certificates presented at every login; see `AuthenticateOptions.certifications`. */
-  certifications?: unknown[];
+  certifications?: AuthenticateOptions["certifications"];
+  /** Proof of work for `/auth/verify`; see `solveSecurityLevel`. */
+  securityNonce?: number;
+  securityLevel?: number;
+  /** Admission-challenge token (`challenge_mode`), presented at login. */
+  challengeToken?: string;
+  /** Alliance voice grant, presented at login; see `AuthenticateOptions.allianceVoiceGrant`. */
+  allianceVoiceGrant?: unknown;
+  /**
+   * Log in at the origin `/info.farm_url` names when it shares the hub's
+   * origin. Default true. A paired device (identity with a subkey cert) always
+   * logs in at the hub itself: the farm cannot resolve a subkey.
+   */
+  authAtFarm?: boolean;
+  /**
+   * The key this hub is stored under. When `/info` presents another key the
+   * client follows it only if the old key endorsed it (`rotation`), and
+   * otherwise throws HubIdentityChangedError instead of talking to a stranger.
+   */
+  hubPublicKey?: string;
+  /** Fires when the hub rotated its key and the endorsement checked out. */
+  onHubKeyRotation?: (oldPubkey: string, newPubkey: string) => void;
   retry?: RetryOptions;
   fetch?: typeof fetch;
   /** Defaults to globalThis.WebSocket (Node >= 22, browsers). */
@@ -57,7 +94,8 @@ export class WavvonClient {
   readonly identity: Identity;
   /** Typed REST client generated from openapi.yaml; bearer, retry and re-auth are built in. */
   readonly rest: Client<paths>;
-  private session: Session | undefined;
+  private _session: Session | undefined;
+  private _hubPublicKey: string | undefined;
   private loggingIn: Promise<Session> | undefined;
   private infoCache: HubInfo | undefined;
   private _state: SessionState = "signed-out";
@@ -70,11 +108,26 @@ export class WavvonClient {
     else if (opts.seed !== undefined) this.identity = identityFromSeed(opts.seed);
     else throw new TypeError("WavvonClient needs a seed or an identity");
     this.dhPins = opts.dhPins ?? new Map<string, string>();
+    this._hubPublicKey = opts.hubPublicKey;
+    if (opts.session) {
+      this._session = { ...opts.session };
+      this._state = "ready";
+    }
     this.rest = createClient<paths>({ baseUrl: this.hubUrl, fetch: (req) => this.authedFetch(req) });
   }
 
   get state(): SessionState {
     return this._state;
+  }
+
+  /** The current session (token, scope, canonical pubkey), or undefined before the first login. */
+  get session(): Readonly<Session> | undefined {
+    return this._session;
+  }
+
+  /** The key this hub is known by: `hubPublicKey`, moved forward by an endorsed rotation. */
+  get hubPublicKey(): string | undefined {
+    return this._hubPublicKey;
   }
 
   /** "authenticating" after a dead session is the reconnecting state of REST. */
@@ -85,30 +138,47 @@ export class WavvonClient {
 
   /** The current session, logging in if there is none. */
   async login(): Promise<Session> {
-    return this.session ?? this.relogin(undefined);
+    return this._session ?? this.relogin(undefined);
   }
 
   /** The identity the hub attributes this program's actions to. */
   get canonicalPubkey(): string | undefined {
-    return this.session?.canonicalPubkey;
+    return this._session?.canonicalPubkey;
   }
 
   private relogin(staleToken: string | undefined): Promise<Session> {
     // Someone else already replaced the token this caller saw fail.
-    if (this.session && this.session.token !== staleToken) return Promise.resolve(this.session);
+    if (this._session && this._session.token !== staleToken) return Promise.resolve(this._session);
     this.loggingIn ??= (async () => {
       this.setState("authenticating");
       try {
-        this.session = await authenticate(this.hubUrl, this.identity, {
+        const info = await this.info();
+        const authUrl =
+          this.opts.authAtFarm === false || this.identity.subkeyCert
+            ? this.hubUrl
+            : farmAuthUrl((info as { farm_url?: string | null }).farm_url, this.hubUrl);
+        const session = await authenticate(authUrl, this.identity, {
           inviteCode: this.opts.inviteCode,
           certifications: this.opts.certifications,
+          securityNonce: this.opts.securityNonce,
+          securityLevel: this.opts.securityLevel,
+          challengeToken: this.opts.challengeToken,
+          allianceVoiceGrant: this.opts.allianceVoiceGrant,
           retry: this.opts.retry,
           fetch: this.opts.fetch,
         });
+        if (authUrl !== this.hubUrl) {
+          await admitFarmToken(this.hubUrl, session.token, this.opts.inviteCode, {
+            fetch: this.opts.fetch,
+            retry: this.opts.retry,
+          });
+        }
+        this._session = session;
         this.setState("ready");
-        return this.session;
+        this.opts.onSession?.(session);
+        return session;
       } catch (e) {
-        this.session = undefined;
+        this._session = undefined;
         this.setState("signed-out");
         throw e;
       } finally {
@@ -146,9 +216,21 @@ export class WavvonClient {
       const doFetch = this.opts.fetch ?? fetch;
       const res = await fetchWithRetry((signal) => doFetch(`${this.hubUrl}/info`, { signal }), this.opts.retry);
       if (!res.ok) throw new HubError(res.status, await res.text());
-      this.infoCache = (await res.json()) as HubInfo;
+      const info = (await res.json()) as HubInfo;
+      this.followKeyRotation(info);
+      this.infoCache = info;
     }
     return this.infoCache;
+  }
+
+  private followKeyRotation(info: HubInfo): void {
+    const known = this._hubPublicKey;
+    if (!known || !info.public_key || info.public_key === known) return;
+    if (!rotationAppliesTo(info.rotation, known) || info.rotation.new_pubkey !== info.public_key) {
+      throw new HubIdentityChangedError(known, info.public_key);
+    }
+    this._hubPublicKey = info.public_key;
+    this.opts.onHubKeyRotation?.(known, info.public_key);
   }
 
   /** Whether the hub advertises `name`. Capabilities, never versions. */
@@ -253,7 +335,7 @@ export class WavvonClient {
           return `${base}?token=${encodeURIComponent(token)}`;
         },
         reauthenticate: async () => {
-          await this.relogin(this.session?.token);
+          await this.relogin(this._session?.token);
         },
         WebSocket: WS,
         retry: this.opts.retry,

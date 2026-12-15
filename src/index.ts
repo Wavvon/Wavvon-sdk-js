@@ -3,10 +3,15 @@ export {
   BOUND_AUTH_CHALLENGE_SCHEME,
   authChallengeSigningBytes,
   authenticate,
+  deviceIdentity,
   identityFromSeed,
+  subkeyCertSigningBytes,
   type AuthenticateOptions,
+  type CertificationContext,
+  type DeviceIdentityOptions,
   type Identity,
   type Session,
+  type SubkeyCert,
 } from "./auth.js";
 export {
   WavvonClient,
@@ -70,6 +75,23 @@ export {
   type WebSocketLike,
   type WsEvent,
 } from "./events.js";
+export { admitFarmToken, farmAuthUrl } from "./farm.js";
+export {
+  PowAbortedError,
+  leadingZeroBits,
+  securityLevelOf,
+  solveSecurityLevel,
+  verifySecurityLevel,
+  type SecurityProof,
+  type SolveOptions,
+} from "./pow.js";
+export {
+  HubIdentityChangedError,
+  hubRotationSigningBytes,
+  rotationAppliesTo,
+  verifyHubRotation,
+  type HubKeyRotation,
+} from "./rotation.js";
 export { MAX_PAGE_SIZE, paginate } from "./pager.js";
 export {
   backoffDelay,

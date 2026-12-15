@@ -20,6 +20,7 @@ import {
   voicePacketSeal,
   identityFromSeed,
   outgoingWebhookSigningKey,
+  subkeyCertSigningBytes,
   verifyDispatch,
   verifyOutgoingWebhook,
   webhookDeliverySigningBytes,
@@ -173,5 +174,15 @@ describe.runIf(present)("tier-1 conformance (wire-vectors.json)", () => {
     const tampered = hexToBytes(v.packet);
     tampered[tampered.length - 1]! ^= 1;
     expect(() => voicePacketOpen(key, salt, tampered)).toThrow();
+  });
+});
+
+describe.runIf(present)("full-client conformance (wire-vectors.json)", () => {
+  it("subkey_cert: signing bytes and master signature", () => {
+    const file = JSON.parse(readFileSync(path, "utf8")) as VectorFile;
+    const v = resolveRefs(file.vectors.subkey_cert!, file.fixtures) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const bytes = subkeyCertSigningBytes(v.inputs);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    expect(bytesToHex(identityFromSeed(v.inputs.signer_seed).sign(bytes))).toBe(v.signature);
   });
 });

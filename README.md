@@ -83,6 +83,26 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 | Voice: join a room, send and receive end-to-end encrypted Opus | `client.joinVoice(channelId)` -> `Voice` |
 | DH key publish, verified and pinned peer keys | `publishDhKey`, `peerDhKey`, `acceptDhKey` |
 
+## Building a full client
+
+Besides programs, the SDK carries what a user-facing client needs from the login:
+
+```js
+const client = new WavvonClient({
+  hubUrl,
+  identity: deviceIdentity({ seed, subkeyCert, dhScalar }), // a paired device; or seed: for an ordinary identity
+  hubPublicKey,                                            // follow an endorsed key rotation, refuse a stranger
+  session: stored,                                         // adopt a stored token: no login until it dies
+  onSession: (s) => persist(s),                            // every token the client obtains itself
+  certifications: (ctx) => gatherFor(ctx.masterPubkey),    // called once per login
+  securityNonce, securityLevel,                            // from solveSecurityLevel(pubkey, level)
+});
+client.session; // { token, scope, canonicalPubkey }
+```
+
+`/auth/*` goes to `/info.farm_url` when it shares the hub origin (a paired device always logs in at the hub).
+The verify request also takes `challengeToken` and `allianceVoiceGrant`.
+
 ## Listing a program in the directory
 
 A Wavvon directory keeps an invite directory: signed `wavvon.identity`

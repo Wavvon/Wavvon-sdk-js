@@ -5,6 +5,9 @@ import { HubError, ReplayUnavailableError, UnsupportedByHubError } from "./error
 import { EventStream, type EventStreamOptions, type HubEvent, type WebSocketCtor } from "./events.js";
 import type { components, paths } from "./generated/schema.js";
 import { fetchWithRetry, type RetryOptions } from "./retry.js";
+
+/** Methods a retry cannot turn into a second write (RFC 9110 §9.2.2). */
+const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"]);
 import { joinVoice, type Voice } from "./voice.js";
 
 export type HubInfo = components["schemas"]["HubInfo"];
@@ -123,12 +126,13 @@ export class WavvonClient {
 
   private async authedFetch(input: Request): Promise<Response> {
     const doFetch = this.opts.fetch ?? fetch;
+    const idempotent = IDEMPOTENT_METHODS.has(input.method.toUpperCase());
     const send = (token: string) =>
       fetchWithRetry((signal) => {
         const req = new Request(input.clone(), { signal });
         req.headers.set("Authorization", `Bearer ${token}`);
         return doFetch(req);
-      }, this.opts.retry);
+      }, this.opts.retry, {}, { idempotent });
     const { token } = await this.login();
     const res = await send(token);
     if (res.status !== 401) return res;

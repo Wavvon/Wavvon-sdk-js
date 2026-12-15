@@ -81,4 +81,31 @@ describe("retry", () => {
     expect(res.status).toBe(403);
     expect(calls).toBe(1);
   });
+
+  it("does not repeat a write after a 5xx: it may already have happened", async () => {
+    let calls = 0;
+    const p = fetchWithRetry(async () => (calls++, new Response(null, { status: 502 })), {}, noSleep, { idempotent: false });
+    await expect(p).rejects.toBeInstanceOf(HubUnavailableError);
+    await expect(p).rejects.toMatchObject({ lastStatus: 502 });
+    expect(calls).toBe(1);
+  });
+
+  it("does not repeat a write after a timeout", async () => {
+    let calls = 0;
+    const p = fetchWithRetry(async () => { calls++; throw new DOMException("timed out", "TimeoutError"); }, {}, noSleep, { idempotent: false });
+    await expect(p).rejects.toBeInstanceOf(HubUnavailableError);
+    expect(calls).toBe(1);
+  });
+
+  it("repeats a write after a 429: the hub did nothing", async () => {
+    let calls = 0;
+    const res = await fetchWithRetry(
+      async () => (calls++ < 2 ? new Response(null, { status: 429 }) : new Response("ok")),
+      {},
+      noSleep,
+      { idempotent: false },
+    );
+    expect(res.status).toBe(200);
+    expect(calls).toBe(3);
+  });
 });

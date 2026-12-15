@@ -72,6 +72,24 @@ describe("WavvonClient", () => {
     await expect(client.rest.GET("/channels")).rejects.toBeInstanceOf(HubUnavailableError);
   });
 
+  it("sends a write once when the hub answers 502", async () => {
+    const hub = fakeHub([]);
+    let posts = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.method === "POST" && new URL(req.url).pathname.endsWith("/messages")) {
+        posts++;
+        return new Response(null, { status: 502 });
+      }
+      return hub.fetchImpl(input, init);
+    }) as typeof fetch;
+    const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fetchImpl, retry: fast });
+    await expect(
+      client.rest.POST("/channels/{channel_id}/messages", { params: { path: { channel_id: "c1" } }, body: { content: "hi" } } as never),
+    ).rejects.toBeInstanceOf(HubUnavailableError);
+    expect(posts).toBe(1);
+  });
+
   it("gates app registration on the apps.register capability", async () => {
     const without = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fakeHub([]).fetchImpl });
     await expect(without.setAppCommands([])).rejects.toBeInstanceOf(UnsupportedByHubError);

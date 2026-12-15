@@ -64,6 +64,7 @@ export async function fetchWithRetry(
   attempt: (signal: AbortSignal) => Promise<Response>,
   opts: RetryOptions = {},
   deps: RetryDeps = {},
+  { idempotent = true }: { idempotent?: boolean } = {},
 ): Promise<Response> {
   const maxAttempts = opts.maxAttempts ?? 8;
   const sleep = deps.sleep ?? realSleep;
@@ -80,6 +81,16 @@ export async function fetchWithRetry(
     } catch (e) {
       if (!isTransientError(e)) throw e;
       error = e;
+    }
+    // A write may already have happened behind a 5xx or a timeout; repeating
+    // it could do it twice. Only a 429 says the hub did nothing. Still "not
+    // now": the caller gets HubUnavailableError, never an answer.
+    if (!idempotent && status !== 429) {
+      throw new HubUnavailableError(
+        status !== undefined ? `hub answered ${status} to a write; not repeated` : "hub unreachable during a write; not repeated",
+        status,
+        { cause: error },
+      );
     }
     lastStatus = status;
     lastError = error;

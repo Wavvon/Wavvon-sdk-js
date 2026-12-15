@@ -532,8 +532,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     for (;;) {
       const ev = await this.inbox.next(STEP_TIMEOUT_MS);
       if (!ev) throw new VoiceError("transport", "socket closed");
-      if (ev.type === "unknown" && ev.rawType === "voice_joined") {
-        joined = ev.raw as Raw;
+      if (ev.type === "voice_joined") {
+        joined = ev as unknown as Raw;
         break;
       }
       if (ev.type === "error" && ev.context === "voice_join") throw new VoiceError("refused", ev.message);
@@ -549,8 +549,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       for (;;) {
         const ev = await this.inbox.next(STEP_TIMEOUT_MS);
         if (!ev) throw new VoiceError("transport", "socket closed");
-        if (ev.type === "unknown" && ev.rawType === "voice_rtc_answer") {
-          answer = str(ev.raw as Raw, "sdp");
+        if (ev.type === "voice_rtc_answer") {
+          answer = ev.sdp;
           break;
         }
         if (ev.type === "error" && ev.context === "voice_rtc_offer") throw new VoiceError("refused", ev.message);
@@ -672,11 +672,12 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       else if (ev.context.startsWith("voice")) this.fail(new VoiceError("refused", `${ev.context}: ${ev.message}`));
       return;
     }
-    if (ev.type !== "unknown" || !ev.rawType.startsWith("voice_")) return;
-    const raw = ev.raw as Raw;
+    const rawType = ev.type === "unknown" ? ev.rawType : ev.type;
+    if (!rawType.startsWith("voice_")) return;
+    const raw = (ev.type === "unknown" ? ev.raw : ev) as Raw;
     // Messages about another room are not this session's.
     if (typeof raw.channel_id === "string" && raw.channel_id !== this._channelId) return;
-    switch (ev.rawType) {
+    switch (rawType) {
       case "voice_participant_joined": {
         const p = participant(raw.participant);
         if (p) {

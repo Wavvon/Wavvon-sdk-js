@@ -1,5 +1,6 @@
 import type { components } from "./generated/schema.js";
 import { HubError } from "./errors.js";
+import { pushSample, rttStats, type RttStats } from "./connectionStats.js";
 import { backoffDelay, type RetryOptions } from "./retry.js";
 
 // ---------------------------------------------------------------------------
@@ -26,30 +27,169 @@ export interface HubEvent {
   replayed?: true;
 }
 
+export interface Reaction {
+  emoji: string;
+  count: number;
+  me: boolean;
+}
+
+export interface VoiceParticipantInfo {
+  public_key: string;
+  display_name: string | null;
+  sender_id?: number | null;
+  /** Alliance-voice visitor: the vouching hub's name. Hub-asserted, never a local member. */
+  visiting_from?: string;
+  muted?: boolean;
+  deafened?: boolean;
+}
+
+export interface VoiceRosterEntry {
+  sender_id: number;
+  public_key: string;
+  display_name?: string;
+}
+
+export interface AttenuationConfig {
+  model: string;
+  max_radius: number;
+  ref_dist: number;
+  rolloff: number;
+}
+
+export interface VoiceZoneSnapshot {
+  zone_id: string;
+  name: string;
+  coordinate_system: string;
+  attenuation: AttenuationConfig;
+  /** pubkey -> position */
+  positions: Record<string, number[]>;
+}
+
+export interface HubStreamInfo {
+  channel_id: string;
+  stream_id: string;
+  sharer_pubkey: string;
+  kind: string;
+  mime: string;
+  has_audio: boolean;
+}
+
+export interface VoiceKeyBundle {
+  recipient_pubkey: string;
+  ciphertext_hex: string;
+  nonce_hex: string;
+}
+
 export type KnownEvent =
   | { type: "hello"; live_seq: number }
   | { type: "error"; context: string; message: string }
   | { type: "pong"; nonce: number; outbound_loss_pct?: number }
+  | { type: "access_changed" }
   | { type: "message"; channel_id: string; message: Message }
   | { type: "message_edited"; channel_id: string; message: Message }
   | { type: "message_deleted"; channel_id: string; message_id: string }
   | { type: "message_pinned"; channel_id: string; message_id: string }
   | { type: "message_unpinned"; channel_id: string; message_id: string }
-  | {
-      type: "reactions_updated";
-      channel_id: string;
-      message_id: string;
-      reactions: { emoji: string; count: number; me: boolean }[];
-    }
+  | { type: "reactions_updated"; channel_id: string; message_id: string; reactions: Reaction[] }
   | { type: "typing"; channel_id: string; public_key: string; display_name: string | null; typing: boolean }
+  | { type: "dm"; conversation_id: string; sender: string; sender_name: string | null; content: string; timestamp: number }
+  | { type: "dm_typing"; conversation_id: string; sender: string; sender_name: string | null; typing: boolean }
+  | { type: "dm_member_changed"; conversation_id: string; added: string[]; removed: string[] }
+  | { type: "forum_event"; channel_id: string; event: Record<string, unknown> }
+  | { type: "poll_vote_updated"; channel_id: string; poll_id: string; totals: Record<string, number> }
   | {
-      type: "dm";
-      conversation_id: string;
-      sender: string;
-      sender_name: string | null;
-      content: string;
-      timestamp: number;
+      type: "soundboard_played";
+      channel_id: string;
+      clip_id: string;
+      clip_name: string;
+      emoji: string | null;
+      public_key: string;
     }
+  | { type: "member_online"; public_key: string }
+  | { type: "member_offline"; public_key: string }
+  | {
+      type: "member_updated";
+      public_key: string;
+      display_name: string | null;
+      avatar: string | null;
+      name_color?: string | null;
+    }
+  | { type: "member_status"; public_key: string; status: string | null; custom: string | null }
+  | { type: "channels_updated" }
+  | { type: "hub_updated" }
+  | { type: "roles_updated" }
+  | { type: "lagged"; count: number }
+  | { type: "recovery_attestation_requested"; request_id: string }
+  | { type: "webhook_disabled"; webhook_id: string; reason: string; last_error?: string }
+  | {
+      type: "voice_joined";
+      channel_id: string;
+      sender_id: number;
+      participants: VoiceParticipantInfo[];
+      voice_token: string;
+      /** Absent on a hub without `voice.talk`: do not read that as "muted". */
+      may_speak?: boolean;
+    }
+  | { type: "voice_participant_joined"; channel_id: string; participant: VoiceParticipantInfo }
+  | { type: "voice_participant_left"; channel_id: string; public_key: string }
+  | { type: "voice_participant_speaking"; channel_id: string; public_key: string; speaking: boolean }
+  | { type: "voice_participant_self_state"; channel_id: string; public_key: string; muted: boolean; deafened: boolean }
+  | { type: "voice_roster_update"; channel_id: string; participants: VoiceRosterEntry[] }
+  | { type: "voice_hands"; channel_id: string; public_keys: string[] }
+  | { type: "voice_pins"; channel_id: string; public_keys: string[] }
+  | { type: "voice_talk_granted"; channel_id: string; public_key: string }
+  | { type: "voice_kicked"; channel_id: string }
+  | { type: "voice_rtc_answer"; sdp: string }
+  | {
+      type: "voice_key_received";
+      channel_id: string;
+      from_sender_id: number;
+      from_pubkey: string;
+      ciphertext_hex: string;
+      nonce_hex: string;
+    }
+  | { type: "voice_key_request"; channel_id: string; new_sender_id: number; new_pubkey: string }
+  | {
+      type: "voice_move";
+      target_channel_id: string;
+      target_channel_name: string;
+      source_channel_id: string | null;
+      event_id: string | null;
+      auto: boolean;
+    }
+  | { type: "voice_whisper_started"; sender_pubkey: string }
+  | { type: "voice_whisper_stopped"; sender_pubkey: string }
+  | {
+      type: "voice_zone_created";
+      channel_id: string;
+      zone_id: string;
+      name: string;
+      coordinate_system: string;
+      attenuation: AttenuationConfig;
+    }
+  | { type: "voice_zone_destroyed"; channel_id: string; zone_id: string }
+  | { type: "voice_position_updated"; channel_id: string; zone_id: string; pubkey: string; position: number[] }
+  | { type: "voice_zone_state"; channel_id: string; zones: VoiceZoneSnapshot[] }
+  | { type: "video_participant_enabled"; channel_id: string; pubkey: string }
+  | { type: "video_participant_disabled"; channel_id: string; pubkey: string }
+  | { type: "video_participants"; channel_id: string; pubkeys: string[] }
+  | { type: "video_offer_in"; channel_id: string; from_pubkey: string; to_pubkey: string; sdp: string }
+  | { type: "video_answer_in"; channel_id: string; from_pubkey: string; to_pubkey: string; sdp: string }
+  | { type: "video_ice_in"; channel_id: string; from_pubkey: string; to_pubkey: string; candidate: string }
+  | {
+      type: "screen_share_started";
+      channel_id: string;
+      stream_id: string;
+      sharer_pubkey: string;
+      kind: string;
+      mime: string;
+      has_audio: boolean;
+    }
+  | { type: "screen_share_stopped"; channel_id: string; stream_id: string; sharer_pubkey: string }
+  | { type: "hub_streams"; streams: HubStreamInfo[] }
+  | { type: "stream_publish_answer"; stream_id: string; sdp: string }
+  | { type: "stream_view_answer"; stream_id: string; sdp: string }
+  | { type: "stream_rtc_error"; stream_id: string; message: string }
   | HubEvent
   | { type: "replay_complete"; replayed: number; live_from_seq: number }
   | { type: "replay_unavailable"; earliest_seq: number; earliest_at: number }
@@ -79,6 +219,7 @@ const KNOWN_TYPES = new Set<string>([
   "hello",
   "error",
   "pong",
+  "access_changed",
   "message",
   "message_edited",
   "message_deleted",
@@ -87,13 +228,60 @@ const KNOWN_TYPES = new Set<string>([
   "reactions_updated",
   "typing",
   "dm",
-  "hub_event",
+  "dm_typing",
+  "dm_member_changed",
+  "forum_event",
+  "poll_vote_updated",
+  "soundboard_played",
+  "member_online",
+  "member_offline",
+  "member_updated",
+  "member_status",
+  "channels_updated",
+  "hub_updated",
+  "roles_updated",
+  "lagged",
+  "recovery_attestation_requested",
+  "webhook_disabled",
+  "voice_joined",
+  "voice_participant_joined",
+  "voice_participant_left",
+  "voice_participant_speaking",
+  "voice_participant_self_state",
+  "voice_roster_update",
+  "voice_hands",
+  "voice_pins",
+  "voice_talk_granted",
+  "voice_kicked",
+  "voice_rtc_answer",
+  "voice_key_received",
+  "voice_key_request",
+  "voice_move",
+  "voice_whisper_started",
+  "voice_whisper_stopped",
+  "voice_zone_created",
+  "voice_zone_destroyed",
+  "voice_position_updated",
+  "voice_zone_state",
+  "video_participant_enabled",
+  "video_participant_disabled",
+  "video_participants",
+  "video_offer_in",
+  "video_answer_in",
+  "video_ice_in",
+  "screen_share_started",
+  "screen_share_stopped",
+  "hub_streams",
+  "stream_publish_answer",
+  "stream_view_answer",
+  "stream_rtc_error",
   "replay_complete",
   "replay_unavailable",
   "app_launch",
   "app_open",
   "app_close",
   "mini_app_message",
+  "hub_event",
 ]);
 
 /** Turns one WebSocket frame into a typed event. Exported for tests. */
@@ -110,26 +298,33 @@ export function parseFrame(data: unknown): WsEvent {
   return { type: "unknown", rawType: typeof t === "string" ? t : "", raw: frame };
 }
 
-/** Client -> server frames a program sends. */
+/** Client -> server frames the hub accepts (WsClientMessage). */
 export type ClientMessage =
   | { type: "subscribe"; channel_id: string }
   | { type: "unsubscribe"; channel_id: string }
   | { type: "typing"; channel_id: string; typing: boolean }
+  | { type: "dm_typing"; conversation_id: string; typing: boolean }
+  /** `online` clears it; `invisible` reads as offline to everyone else. */
+  | { type: "set_status"; status: "online" | "away" | "dnd" | "invisible" | (string & {}); custom?: string }
   | { type: "ping"; nonce: number }
   | { type: "resume"; since_seq: number }
   | { type: "component_interaction"; message_id: string; custom_id: string; values?: string[] }
   | { type: "app_announce"; channel_id: string; title: string; description: string }
+  | { type: "app_join"; app_id: string; channel_id: string }
   | { type: "app_dismiss"; channel_id: string }
   | { type: "mini_app_message"; app_id: string; channel_id: string; payload: string; to_pubkey?: string }
   | { type: "voice_join"; channel_id: string }
   | { type: "voice_leave"; channel_id: string }
+  | { type: "voice_watch"; channel_id: string }
+  | { type: "voice_unwatch" }
   | { type: "voice_rtc_offer"; token: string; sdp: string }
   | { type: "voice_speaking"; channel_id: string; speaking: boolean }
-  | {
-      type: "voice_key_offer";
-      channel_id: string;
-      bundles: { recipient_pubkey: string; ciphertext_hex: string; nonce_hex: string }[];
-    }
+  | { type: "voice_self_state"; channel_id: string; muted: boolean; deafened: boolean }
+  | { type: "voice_key_offer"; channel_id: string; bundles: VoiceKeyBundle[] }
+  | { type: "voice_whisper_start"; targets: { type: "user" | "channel" | "role" | (string & {}); id: string }[] }
+  | { type: "voice_whisper_stop" }
+  | { type: "voice_whisper_optout"; enabled: boolean }
+  | { type: "voice_move"; target_pubkey: string; target_channel_id: string; event_id?: string }
   | { type: "voice_position_update"; zone_id: string; position: number[] }
   | {
       type: "voice_zone_create";
@@ -138,8 +333,39 @@ export type ClientMessage =
       coordinate_system: string;
       attenuation: Record<string, unknown>;
       auth_mode: string;
+      session_id?: string;
     }
-  | { type: "voice_zone_destroy"; zone_id: string };
+  | { type: "voice_zone_destroy"; zone_id: string }
+  | { type: "video_enable"; channel_id: string }
+  | { type: "video_disable"; channel_id: string }
+  | { type: "video_offer"; channel_id: string; to_pubkey: string; sdp: string }
+  | { type: "video_answer"; channel_id: string; to_pubkey: string; sdp: string }
+  | { type: "video_ice"; channel_id: string; to_pubkey: string; candidate: string }
+  | {
+      type: "screen_share_start";
+      channel_id: string;
+      stream_id: string;
+      kind: string;
+      mime: string;
+      has_audio: boolean;
+      width?: number;
+      height?: number;
+      fps?: number;
+      kbps?: number;
+      /** `room`: only the voice room sees it; anything else, the whole hub. */
+      audience?: string;
+    }
+  | { type: "screen_share_stop"; channel_id: string; stream_id: string }
+  | { type: "stream_list" }
+  | { type: "stream_publish_offer"; stream_id: string; sdp: string }
+  | { type: "stream_view_offer"; stream_id: string; sdp: string }
+  | { type: "stream_view_close"; stream_id: string };
+
+/** Forward-compatibility escape hatch: any frame, for a message type newer than this SDK. */
+export interface RawClientMessage {
+  type: string;
+  [key: string]: unknown;
+}
 
 // ---------------------------------------------------------------------------
 // The socket
@@ -174,6 +400,11 @@ export interface EventStreamOptions {
    * its position across restarts). Without it the stream starts from now.
    */
   sinceSeq?: number;
+  /**
+   * Send an app-level `ping` this often (ms) while open, which feeds
+   * `connectionStats()`. Wavvon's own clients use 2000. Default 0: no probes.
+   */
+  pingIntervalMs?: number;
 }
 
 type Handler<E> = (event: E) => void;
@@ -193,6 +424,11 @@ export class EventStream {
   private attempt = 0;
   private stopped = false;
   private _state: ConnectionState = "connecting";
+  private rttSamples: number[] = [];
+  private lossPct: number | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | undefined;
+  private wake: (() => void) | undefined;
+  private readonly pingIntervalMs: number;
   /**
    * Why the stream closed on its own: the hub refused a fresh login (401/403),
    * which is what a kick, a ban or leaving the hub looks like. Undefined while
@@ -207,6 +443,7 @@ export class EventStream {
     opts: EventStreamOptions = {},
   ) {
     this.lastSeq = opts.sinceSeq;
+    this.pingIntervalMs = opts.pingIntervalMs ?? 0;
     void this.open();
   }
 
@@ -231,8 +468,57 @@ export class EventStream {
   }
 
   send(message: ClientMessage): void {
+    this.sendRaw(message);
+  }
+
+  /** Sends any frame, for a message type newer than `ClientMessage`. */
+  sendRaw(message: RawClientMessage): void {
     if (!this.ws || this._state !== "open") throw new Error(`socket is ${this._state}, not open`);
     this.ws.send(JSON.stringify(message));
+  }
+
+  /** One round-trip probe now. The nonce is the send time, so the hub keeps no state. */
+  ping(): void {
+    this.send({ type: "ping", nonce: Date.now() });
+  }
+
+  /** Round trip (median, jitter) from the last probes; nulls before the first pong. */
+  connectionStats(): RttStats {
+    return rttStats(this.rttSamples);
+  }
+
+  /**
+   * Outbound voice loss the hub reported on the last pong, or null when the
+   * hub does not report it or this identity is not sending voice. Null is
+   * "no number", never 0.
+   */
+  outboundLossPercent(): number | null {
+    return this.lossPct;
+  }
+
+  /** Resolves once the socket is open; rejects if the stream closes or `timeoutMs` passes first. */
+  whenOpen(timeoutMs = 15_000): Promise<void> {
+    if (this._state === "open") return Promise.resolve();
+    if (this._state === "closed") return Promise.reject(new Error("stream is closed"));
+    return new Promise<void>((resolve, reject) => {
+      const done = (fn: () => void) => {
+        clearTimeout(timer);
+        off();
+        fn();
+      };
+      const off = this.onStateChange((s) => {
+        if (s === "open") done(resolve);
+        else if (s === "closed") done(() => reject(new Error("stream closed before it opened")));
+      });
+      const timer = setTimeout(() => done(() => reject(new Error("socket did not open in time"))), timeoutMs);
+    });
+  }
+
+  /** Skips the backoff wait and reconnects now. Does nothing while open, opening or closed. */
+  reconnectNow(): void {
+    if (this.stopped || this._state !== "reconnecting" || !this.wake) return;
+    this.attempt = 0;
+    this.wake();
   }
 
   /** Mini-app host: show a launch card in a channel. */
@@ -255,8 +541,30 @@ export class EventStream {
 
   close(): void {
     this.stopped = true;
+    this.stopProbing();
+    this.wake?.();
     this.ws?.close();
     this.setState("closed");
+  }
+
+  private startProbing() {
+    this.stopProbing();
+    if (this.pingIntervalMs <= 0) return;
+    const probe = () => {
+      try {
+        this.ping();
+      } catch {
+        // not open any more; the close handler stops the timer
+      }
+    };
+    probe();
+    this.pingTimer = setInterval(probe, this.pingIntervalMs);
+    (this.pingTimer as { unref?: () => void }).unref?.();
+  }
+
+  private stopProbing() {
+    if (this.pingTimer !== undefined) clearInterval(this.pingTimer);
+    this.pingTimer = undefined;
   }
 
   private setState(s: ConnectionState) {
@@ -288,8 +596,14 @@ export class EventStream {
         greeted = true;
         this.attempt = 0;
         this.setState("open");
+        this.startProbing();
         if (this.lastSeq === undefined) this.lastSeq = event.live_seq;
         else ws.send(JSON.stringify({ type: "resume", since_seq: this.lastSeq }));
+      } else if (event.type === "pong") {
+        // A pong for a probe sent before a reconnect reads as one large
+        // sample and ages out of the window.
+        this.rttSamples = pushSample(this.rttSamples, Date.now() - event.nonce);
+        this.lossPct = typeof event.outbound_loss_pct === "number" ? event.outbound_loss_pct : null;
       } else if (event.type === "hub_event") {
         // Live events that arrived during a replay are flushed after it and
         // can repeat what the replay already carried.
@@ -299,6 +613,7 @@ export class EventStream {
       this.emit(event);
     };
     ws.onclose = () => {
+      if (this.ws === ws) this.stopProbing();
       if (this.ws === ws) this.scheduleReconnect(!greeted);
     };
     ws.onerror = () => {
@@ -310,7 +625,14 @@ export class EventStream {
     if (this.stopped) return;
     this.setState("reconnecting");
     this.attempt++;
-    await new Promise((r) => setTimeout(r, backoffDelay(this.attempt, this.deps.retry)));
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, backoffDelay(this.attempt, this.deps.retry));
+      this.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    this.wake = undefined;
     if (this.stopped) return;
     if (diedBeforeHello) {
       // A refused upgrade is indistinguishable from a dropped one in the

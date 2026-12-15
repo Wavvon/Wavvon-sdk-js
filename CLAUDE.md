@@ -28,7 +28,9 @@ GitHub Actions workflow files: explain choices in the commit message.
    edits. The spec is used as-is: a gap in it is fixed in Wavvon-docs, not
    patched here. Never edit the generated file by hand.
 2. **Hand-written core** - `src/`:
-   - `auth.ts` challenge rules and login; `retry.ts` backoff; `client.ts`
+   - `auth.ts` challenge rules, login, device identity (subkey cert), verify
+     extensions; `pow.ts` the security-level solver; `farm.ts` farm auth url and
+     token admission; `rotation.ts` hub key rotation endorsements; `retry.ts` backoff; `client.ts`
      `WavvonClient` (openapi-fetch with a custom fetch that adds the bearer,
      retries and re-authenticates on 401), capabilities, app registration,
      polling; `pager.ts`; `events.ts` the WebSocket stream and frame types;
@@ -66,7 +68,8 @@ GitHub Actions workflow files: explain choices in the commit message.
 - **Never send the seed** or any private key anywhere. Never invent a wire
   format: signed bytes come from wire-format.md and the vectors; a new one is
   a server-side change first. Never model a bot as an account or send
-  `is_bot`. Tier 1 is community-axis only (no DMs E2E, pairing, home hub).
+  `is_bot`. Tier 1 is community-axis only (no DMs E2E, no pairing flow, no home hub): a
+  device identity only *presents* a subkey cert it was handed.
 
 Code is authoritative over docs. When they disagree, follow the hub code and
 report the doc bug to Wavvon-docs.

@@ -8,11 +8,12 @@
 //
 // Authenticates as a fresh identity, posts a message, registers a slash
 // command, invokes it, checks that the verified invocation's reply lands
-// in the channel, and polls the message back from GET /me/events. scripts/smoke-local.mjs boots a hub and runs this.
+// in the channel, polls the message back from GET /me/events, and (on a hub
+// with apps.needs) declares permission needs and reads them back. scripts/smoke-local.mjs boots a hub and runs this.
 
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { WavvonClient, createDispatchHandler, ok, toNodeListener } from "../dist/index.js";
+import { HubError, WavvonClient, createDispatchHandler, ok, toNodeListener } from "../dist/index.js";
 
 const hubUrl = process.env.WAVVON_SMOKE_HUB;
 const inviteCode = process.env.WAVVON_SMOKE_INVITE;
@@ -111,6 +112,25 @@ try {
   const after = await client.pollEvents(polled.at(-1).seq);
   if (after.some((e) => e.seq <= polled.at(-1).seq)) fail("the cursor did not page forward");
   step(`polled ${polled.length} events, ours at seq ${ours.seq}`);
+
+  if (await client.hasCapability("apps.needs")) {
+    const profile = { name: "SDK smoke", description: "@wavvon/sdk smoke test", webhook_url: webhookUrl };
+    const needs = [{ permission: "messages.send" }, { permission: "messages.manage", channel_id: channelId }];
+    await client.setAppProfile({ ...profile, needs });
+    const declared = (await client.getAppRegistration())?.needs ?? fail("GET /me/app returned no needs");
+    const shape = declared.map((n) => [n.permission, n.channel_id ?? null]);
+    if (JSON.stringify(shape) !== JSON.stringify([["messages.send", null], ["messages.manage", channelId]]))
+      fail(`needs read back as ${JSON.stringify(declared)}`);
+    if (declared.some((n) => typeof n.held !== "boolean")) fail(`held missing in ${JSON.stringify(declared)}`);
+    if (declared[1].held) fail("messages.manage reported held: the declaration must grant nothing");
+    await client.setAppProfile(profile);
+    if ((await client.getAppRegistration())?.needs?.length !== 2) fail("omitting needs did not keep them");
+    const bad = await client.setAppProfile({ ...profile, needs: [{ permission: "no.such.permission" }] }).catch((e) => e);
+    if (!(bad instanceof HubError) || bad.status !== 400) fail(`unknown permission answered ${bad}`);
+    await client.setAppProfile({ ...profile, needs: [] });
+    if ((await client.getAppRegistration())?.needs?.length !== 0) fail("needs: [] did not clear them");
+    step(`declared needs and read them back (${declared.map((n) => `${n.permission} held=${n.held}`).join(", ")})`);
+  } else step("hub lacks apps.needs: needs not declared");
 
   if (unknown.length) step(`frames this SDK does not model (delivered as unknown): ${[...new Set(unknown)].join(", ")}`);
   stream.close();

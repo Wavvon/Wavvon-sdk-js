@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EventStream, parseFrame, type WebSocketLike, type WsEvent } from "../src/index.js";
+import { EventStream, HubError, parseFrame, type WebSocketLike, type WsEvent } from "../src/index.js";
 
 describe("parseFrame", () => {
   it("types known frames", () => {
@@ -104,5 +104,24 @@ describe("EventStream", () => {
     expect(s.sent).toEqual([{ type: "resume", since_seq: 4 }]);
     stream.close();
     expect(stream.state).toBe("closed");
+  });
+
+  it("stops for good when the hub refuses a fresh login", async () => {
+    FakeSocket.all = [];
+    const stream = new EventStream({
+      url: async () => "ws://hub/ws",
+      reauthenticate: async () => {
+        throw new HubError(403, "banned");
+      },
+      WebSocket: FakeSocket,
+      retry: { baseDelayMs: 1, maxDelayMs: 1 },
+    });
+    await tick();
+    FakeSocket.all[0]!.close();
+    await tick();
+    await tick();
+    expect(stream.state).toBe("closed");
+    expect(stream.endedBy?.status).toBe(403);
+    expect(FakeSocket.all).toHaveLength(1);
   });
 });

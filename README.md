@@ -1,5 +1,10 @@
 # @wavvon/sdk
 
+[![npm](https://img.shields.io/npm/v/@wavvon/sdk)](https://www.npmjs.com/package/@wavvon/sdk)
+[![CI](https://github.com/Wavvon/Wavvon-sdk-js/actions/workflows/ci.yml/badge.svg)](https://github.com/Wavvon/Wavvon-sdk-js/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](package.json)
+
 Write programs that talk to a [Wavvon](https://github.com/Wavvon) hub: bots,
 apps with slash commands and buttons, event consumers, mini-app hosts, and
 receivers for outgoing webhooks.
@@ -11,7 +16,8 @@ package implements is
 [sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md) (tier 1).
 
 - TypeScript, ESM, strict types. Node 20 or later, and browsers.
-- Depends on `@noble/curves`, `@noble/hashes` and `openapi-fetch`. Nothing else.
+- Depends on `@noble/curves`, `@noble/hashes`, `@noble/ciphers` and `openapi-fetch`.
+  Voice also needs `werift` (an optional peer dependency, Node 22+).
 - Apache-2.0, so a closed-source program can use it.
 
 ## Install
@@ -41,7 +47,12 @@ createServer(toNodeListener(createDispatchHandler({
   onSlashCommand: (inv) => ({ reply: { body: `you said: ${inv.args_raw}` } }),
 }))).listen(8080);
 
-await client.setAppProfile({ name: "Echo", webhook_url: "https://bot.example/hook" });
+await client.setAppProfile({
+  name: "Echo",
+  webhook_url: "https://bot.example/hook",
+  // What the program needs to run, so an admin sees what is missing. Grants nothing.
+  needs: [{ permission: "messages.send" }],
+});
 await client.setAppCommands([{ name: "echo", description: "Repeat after me" }]);
 
 const events = client.connect();
@@ -62,10 +73,105 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 | Keyset paging to the end of a list | `paginate` |
 | WebSocket events with resume after reconnect | `client.connect()` -> `EventStream` |
 | HTTP polling instead of a socket | `client.pollEvents(cursor)` |
-| App registration | `setAppProfile`, `setAppCommands`, `setAppSubscriptions` |
+| App registration | `setAppProfile`, `setAppCommands`, `setAppSubscriptions`, `getAppRegistration` |
+| Declared permission needs, read back with `held` per entry | `setAppProfile({ needs })`, `getAppRegistration()` |
 | Slash command and button webhooks | `createDispatchHandler`, `verifyDispatch` |
 | Outgoing webhook receiver | `verifyOutgoingWebhook` |
+| Invite-directory listing (find me and invite me) | `publishListing`, `unpublishListing` |
+| Client listing, and a `wavvon publish` command | `publishClientListing`, `unpublishClientListing`, `npx @wavvon/sdk publish` |
 | Mini-app host | `EventStream.announceApp`, `dismissApp`, `sendMiniAppMessage` |
+| Voice: join a room, send and receive end-to-end encrypted Opus | `client.joinVoice(channelId)` -> `Voice` |
+| DH key publish, verified and pinned peer keys | `publishDhKey`, `peerDhKey`, `acceptDhKey` |
+
+## Listing a program in the directory
+
+A Wavvon directory keeps an invite directory: signed `wavvon.identity`
+listings of people and programs that want to be found and invited
+([invite-directory.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/invite-directory.md)).
+`publishListing` builds the document with `pubkey` from your identity,
+signs its exact bytes and posts it; `unpublishListing` sends the signed
+delete. The seed never leaves the process.
+
+```js
+import { identityFromSeed, publishListing, unpublishListing } from "@wavvon/sdk";
+
+const identity = identityFromSeed(process.env.WAVVON_SEED);
+const url = await publishListing(identity, {
+  name: "Echo",
+  tagline: "Repeats what you say",
+  tags: ["utility"],
+  languages: ["en"],
+  contact: { home_hub: "https://hub.example" },   // or { endpoint: "https://bot.example/invites" }
+  app: { commands: [{ name: "echo", description: "Repeat after me" }] },
+}, { directory: "https://directory.example" });
+
+await unpublishListing(identity, { directory: "https://directory.example" });
+```
+
+`contact` must name exactly one route; the SDK refuses anything else before
+sending. `kind` defaults to `"program"` and `listedAt` to now: the
+directory keeps only the newest listing per key. A refusal (bad field, wrong
+signature, an older `listedAt`) throws `DirectoryError` with the reason the
+directory gave; 429 and 5xx are retried like hub calls. See
+[examples/publish-listing.mjs](examples/publish-listing.mjs).
+
+## Publishing from the command line
+
+The package carries a `wavvon` command that publishes a listing file without
+any code: a `.wavvonclient` (`"format": "wavvon.client"`) for a client, or
+a `wavvon.identity` listing for a person or program.
+
+```sh
+export WAVVON_SEED=<64 hex chars>     # or --seed-file <path>; never an argument
+npx @wavvon/sdk publish my-client.wavvonclient --directory https://directory.example
+npx @wavvon/sdk publish --remove my-client.wavvonclient --directory https://directory.example
+```
+
+It fills `author_pubkey` (or `pubkey`) from the key, signs the exact
+payload bytes, posts them and prints the listing URL; `--remove` sends the
+signed delete. `WAVVON_DIRECTORY` can stand in for `--directory`. A
+refusal is printed as the directory wrote it. A client listing is identified
+by the hash of its bytes, so remove it with the same file you published. A
+minimal `.wavvonclient`:
+
+```json
+{
+  "format": "wavvon.client",
+  "version": 1,
+  "name": "Tiny Client",
+  "tagline": "A minimal Wavvon client",
+  "description": "Text only, for the terminal.",
+  "maintainer": "Your name",
+  "platforms": ["linux"],
+  "languages": ["en"],
+  "features": { "text": { "support": "full" } }
+}
+```
+
+## Voice
+
+```sh
+npm install werift
+```
+
+```ts
+const voice = await client.joinVoice(channelId); // DH publish, join, WebRTC, key offer
+voice.sendOpus(packet);                          // one 20 ms Opus packet, paced to real time
+voice.setPosition(zoneId, [40, 60]);             // proximity rooms: coalesced, >= 50 ms apart
+for await (const ev of voice) {
+  if (ev.type === "audio") ev.opus;              // decrypted, with from, senderId, ts, ctr
+}
+await voice.leave();
+```
+
+The SDK owns key distribution and rotation, pacing, the replay watermark and
+the position rate limit; mute, deafen, moves and a changed DH key are the
+program's to decide (`setMuted`, `setDeafened`, `move_requested`,
+`key_skipped`). Only 20 ms Opus packets are accepted: there is no PCM
+encoder, so bring your own (or pass through an Ogg Opus source). Peer DH keys
+are pinned in memory; pass `dhPins` (anything with `get` and `set`) to keep
+them across restarts. The design is
+[sdk-voice.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk-voice.md).
 
 ## Capabilities each feature needs
 
@@ -75,11 +181,13 @@ advertise throws `UnsupportedByHubError`.
 
 | Feature | Capability |
 |---|---|
-| `setAppProfile`, `setAppCommands`, `setAppSubscriptions`, embeds, game cards | `apps.register` |
+| `setAppProfile`, `setAppCommands`, `setAppSubscriptions`, `getAppRegistration`, embeds, game cards | `apps.register` |
+| `needs` in `setAppProfile` (left out, not refused, on a hub without it) | `apps.needs` |
 | `verifyDispatch` / `verifyOutgoingWebhook` (they require `X-Wavvon-Signature-V1`) | `webhooks.signedtimestamp` |
 | Paging `GET /users`, `/conversations/{id}/messages`, `/admin/reports` | `list.cursor` |
 | Paging bans, mutes, invites, pending, conversations, pins, polls | `list.cursor.lists` |
 | `ping` / `pong` over the socket | `ws.ping` |
+| `joinVoice` | `channels.voice` and `voice.webrtc` |
 
 Login, REST, the socket and polling need no capability.
 
@@ -104,7 +212,8 @@ Login, REST, the socket and polling need no capability.
 
 Every signed byte sequence is checked against the shared wire vectors in
 Wavvon-server (`crates/identity/wire-vectors.json`): the auth challenge, the
-Ed25519 dispatch signature, and the outgoing-webhook HKDF + HMAC. CI reads them
+Ed25519 dispatch signature, the outgoing-webhook HKDF + HMAC, the DH key
+record and the voice key wrap and packet seal. CI reads them
 from Wavvon-server at commit `78ff4aab3ba905ef4480d02d47f24d63762cc697`, a pin
 moved on purpose when the vectors change.
 

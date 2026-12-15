@@ -9,6 +9,7 @@ function fakeHub(capabilities: string[]) {
   let valid = "";
   let flaky = 0;
   const log: string[] = [];
+  const bodies: Record<string, unknown> = {};
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(String(input), init);
     const path = new URL(req.url).pathname;
@@ -22,6 +23,14 @@ function fakeHub(capabilities: string[]) {
     if (req.headers.get("authorization") !== `Bearer ${valid}`) return new Response("expired", { status: 401 });
     if (path === "/channels" && flaky-- > 0) return new Response(null, { status: 429 });
     if (path === "/me/app/commands") return new Response(null, { status: 200 });
+    if (path === "/me/app/profile") {
+      bodies[path] = await req.json();
+      return new Response(null, { status: 200 });
+    }
+    if (path === "/me/app") {
+      if (!bodies["/me/app/profile"]) return new Response("no app", { status: 404 });
+      return Response.json({ pubkey: "me", name: "Echo", commands: [], needs: [{ permission: "messages.send", held: false }] });
+    }
     if (path === "/me/events") {
       const cursor = new URL(req.url).searchParams.get("cursor");
       log.push(`cursor=${cursor}`);
@@ -33,6 +42,7 @@ function fakeHub(capabilities: string[]) {
   return {
     fetchImpl,
     log,
+    bodies,
     revoke: () => (valid = "revoked"),
     flake: (n: number) => (flaky = n),
   };
@@ -69,6 +79,21 @@ describe("WavvonClient", () => {
     const withCap = new WavvonClient({ hubUrl: "http://hub", seed, fetch: hub.fetchImpl });
     await withCap.setAppCommands([{ name: "echo", description: "Echo" }]);
     expect(hub.log).toContain("PUT /me/app/commands");
+  });
+
+  it("declares needs only to a hub that advertises apps.needs", async () => {
+    const needs = [{ permission: "messages.send" }, { permission: "messages.manage", channel_id: "c1" }];
+    const hub = fakeHub(["apps.register", "apps.needs"]);
+    const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: hub.fetchImpl });
+    expect(await client.getAppRegistration()).toBeUndefined();
+    await client.setAppProfile({ name: "Echo", needs });
+    expect(hub.bodies["/me/app/profile"]).toEqual({ name: "Echo", needs });
+    expect((await client.getAppRegistration())?.needs).toEqual([{ permission: "messages.send", held: false }]);
+
+    const old = fakeHub(["apps.register"]);
+    const oldClient = new WavvonClient({ hubUrl: "http://hub", seed, fetch: old.fetchImpl });
+    await oldClient.setAppProfile({ name: "Echo", needs });
+    expect(old.bodies["/me/app/profile"]).toEqual({ name: "Echo" });
   });
 
   it("polls hub_event envelopes after a cursor and reports a cursor outside the window", async () => {

@@ -1,4 +1,5 @@
 import type { components } from "./generated/schema.js";
+import { HubError } from "./errors.js";
 import { backoffDelay, type RetryOptions } from "./retry.js";
 
 // ---------------------------------------------------------------------------
@@ -18,7 +19,7 @@ export interface HubEvent {
   hub_url: string;
   at: number;
   payload: Record<string, unknown>;
-  /** Replay only, and only when the audit row has them. */
+  /** Present on live pushes, webhooks and replay alike, when the event has them; absent, never null, otherwise. */
   actor_pubkey?: string;
   target_pubkey?: string;
   channel_id?: string;
@@ -109,7 +110,7 @@ export function parseFrame(data: unknown): WsEvent {
   return { type: "unknown", rawType: typeof t === "string" ? t : "", raw: frame };
 }
 
-/** Client -> server frames a tier-1 program sends. */
+/** Client -> server frames a program sends. */
 export type ClientMessage =
   | { type: "subscribe"; channel_id: string }
   | { type: "unsubscribe"; channel_id: string }
@@ -119,7 +120,26 @@ export type ClientMessage =
   | { type: "component_interaction"; message_id: string; custom_id: string; values?: string[] }
   | { type: "app_announce"; channel_id: string; title: string; description: string }
   | { type: "app_dismiss"; channel_id: string }
-  | { type: "mini_app_message"; app_id: string; channel_id: string; payload: string; to_pubkey?: string };
+  | { type: "mini_app_message"; app_id: string; channel_id: string; payload: string; to_pubkey?: string }
+  | { type: "voice_join"; channel_id: string }
+  | { type: "voice_leave"; channel_id: string }
+  | { type: "voice_rtc_offer"; token: string; sdp: string }
+  | { type: "voice_speaking"; channel_id: string; speaking: boolean }
+  | {
+      type: "voice_key_offer";
+      channel_id: string;
+      bundles: { recipient_pubkey: string; ciphertext_hex: string; nonce_hex: string }[];
+    }
+  | { type: "voice_position_update"; zone_id: string; position: number[] }
+  | {
+      type: "voice_zone_create";
+      zone_id: string;
+      name: string;
+      coordinate_system: string;
+      attenuation: Record<string, unknown>;
+      auth_mode: string;
+    }
+  | { type: "voice_zone_destroy"; zone_id: string };
 
 // ---------------------------------------------------------------------------
 // The socket
@@ -173,6 +193,12 @@ export class EventStream {
   private attempt = 0;
   private stopped = false;
   private _state: ConnectionState = "connecting";
+  /**
+   * Why the stream closed on its own: the hub refused a fresh login (401/403),
+   * which is what a kick, a ban or leaving the hub looks like. Undefined while
+   * running and after `close()`.
+   */
+  endedBy: HubError | undefined;
   /** Highest hub_event seq seen (or the hub's live seq at first connect). */
   lastSeq: number | undefined;
 
@@ -289,7 +315,16 @@ export class EventStream {
     if (diedBeforeHello) {
       // A refused upgrade is indistinguishable from a dropped one in the
       // browser API; a fresh session costs one login and rules out the token.
-      await this.deps.reauthenticate().catch(() => {});
+      try {
+        await this.deps.reauthenticate();
+      } catch (e) {
+        // Membership ended: reconnecting would only knock on a closed door.
+        if (e instanceof HubError && (e.status === 401 || e.status === 403)) {
+          this.endedBy = e;
+          this.close();
+          return;
+        }
+      }
     }
     void this.open();
   }

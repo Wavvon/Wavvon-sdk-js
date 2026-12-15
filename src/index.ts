@@ -64,13 +64,21 @@ export {
 export {
   EventStream,
   parseFrame,
+  type AttenuationConfig,
   type ClientMessage,
   type ConnectionState,
   type EventStreamOptions,
   type HubEvent,
+  type HubStreamInfo,
   type KnownEvent,
   type Message,
+  type RawClientMessage,
+  type Reaction,
   type UnknownEvent,
+  type VoiceKeyBundle,
+  type VoiceParticipantInfo,
+  type VoiceRosterEntry,
+  type VoiceZoneSnapshot,
   type WebSocketCtor,
   type WebSocketLike,
   type WsEvent,
@@ -92,7 +100,8 @@ export {
   verifyHubRotation,
   type HubKeyRotation,
 } from "./rotation.js";
-export { MAX_PAGE_SIZE, paginate } from "./pager.js";
+export { MAX_PAGE_SIZE, paginate, type PaginateOptions } from "./pager.js";
+export { RTT_WINDOW, pushSample, rttStats, type RttStats } from "./connectionStats.js";
 export {
   backoffDelay,
   fetchWithRetry,

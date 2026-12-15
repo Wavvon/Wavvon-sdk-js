@@ -8,8 +8,8 @@ describe("parseFrame", () => {
   });
 
   it("delivers unknown types with the raw payload", () => {
-    const raw = { type: "voice_zone_created", zone_id: "z" };
-    expect(parseFrame(JSON.stringify(raw))).toEqual({ type: "unknown", rawType: "voice_zone_created", raw });
+    const raw = { type: "future_frame", zone_id: "z" };
+    expect(parseFrame(JSON.stringify(raw))).toEqual({ type: "unknown", rawType: "future_frame", raw });
   });
 
   it("delivers garbage and binary frames as unknown too", () => {

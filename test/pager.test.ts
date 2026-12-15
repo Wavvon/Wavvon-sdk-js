@@ -48,3 +48,28 @@ describe("paginate", () => {
     await expect(collect(paginate(failing, (r) => r.code, 3))).rejects.toThrow("503");
   });
 });
+
+describe("paginate gates", () => {
+  it("makes one request when the hub lacks the paging capability", async () => {
+    const calls: (string | undefined)[] = [];
+    const got = await collect(
+      paginate(async (c) => (calls.push(c), rows), (r) => r.code, 3, { supported: async () => false }),
+    );
+    expect(got).toEqual(rows);
+    expect(calls).toEqual([undefined]);
+  });
+
+  it("walks pages when the capability is there", async () => {
+    expect(await collect(paginate(endpoint, (r) => r.code, 3, { supported: true }))).toEqual(rows);
+  });
+
+  it("throws at the page cap instead of returning a truncated list", async () => {
+    const seen: string[] = [];
+    await expect(
+      (async () => {
+        for await (const r of paginate(endpoint, (r) => r.code, 3, { maxPages: 2 })) seen.push(r.code);
+      })(),
+    ).rejects.toThrow(WavvonError);
+    expect(seen).toHaveLength(6);
+  });
+});

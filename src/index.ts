@@ -309,9 +309,14 @@ export {
   voicePacketOpen,
   voicePacketSeal,
   type AudioFrame,
+  type JoinVoiceOptions,
   type Participant,
   type VoiceEvent,
   type Zone,
 } from "./voice.js";
-export { MAX_PACKET as MAX_VOICE_PACKET } from "./voiceTransport.js";
+export { MAX_PACKET as MAX_VOICE_PACKET, type Link, type LinkHandlers, type PendingOffer, type VoiceTransport, type VoiceTransportOption } from "./voiceTransport.js";
+export { browserTransport } from "./voiceTransportBrowser.js";
+export { weriftTransport } from "./voiceTransportWerift.js";
+export { resolveTransport } from "./voiceTransportSelect.js";
+export type { VoicePins, WhisperTarget } from "./voiceOps.js";
 export type { components, paths } from "./generated/schema.js";

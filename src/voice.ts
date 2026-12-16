@@ -13,10 +13,13 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8 } from "./bytes.js";
 import type { WavvonClient } from "./client.js";
-import { peerDhKey, publishDhKey, type DhPinStore } from "./dh.js";
+import { peerDhKey, publishDhKey, type DhPinStore, type DhSigner } from "./dh.js";
 import { DhKeyChangedError, DhKeyUnsignedError, RecipientHasNoKeyError, VoiceError } from "./errors.js";
 import type { ClientMessage, EventStream, WsEvent } from "./events.js";
-import { MAX_PACKET, createOffer, type Link } from "./voiceTransport.js";
+import { MAX_PACKET, type Link, type VoiceTransport, type VoiceTransportOption } from "./voiceTransport.js";
+import { resolveTransport } from "./voiceTransportSelect.js";
+import * as ops from "./voiceOps.js";
+import type { VoicePins, WhisperTarget } from "./voiceOps.js";
 
 // ---------------------------------------------------------------------------
 // Crypto (wire-format.md, "Voice key wrap" and "Voice packet seal")
@@ -182,6 +185,14 @@ export type VoiceEvent =
   | { type: "rejoining" }
   /** A participant could not be given this program's key (no DH key, or a changed one), so it cannot hear it. */
   | { type: "key_skipped"; publicKey: string; reason: string }
+  /** The raised hands of the room (the floor in a room with a talk-power threshold), after any change. */
+  | { type: "hands"; publicKeys: string[] }
+  /** The room's stage pins, after any change. */
+  | { type: "pins"; publicKeys: string[] }
+  /** A participant's own mute and deafen, as they reported it. */
+  | { type: "self_state"; publicKey: string; muted: boolean; deafened: boolean }
+  /** Someone started or stopped whispering to this program. */
+  | { type: "whisper"; publicKey: string; active: boolean }
   /** A `voice_*` message this SDK does not model. */
   | { type: "unknown"; raw: unknown }
   | { type: "error"; error: Error };
@@ -230,6 +241,7 @@ interface Raw {
 const str = (r: Raw, k: string): string => (typeof r[k] === "string" ? (r[k] as string) : "");
 const u16 = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffff ? v : undefined;
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 const numbers = (v: unknown): number[] => (Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : []);
 
 function participant(v: unknown): Participant | undefined {
@@ -252,20 +264,42 @@ const isPerPeer = (e: unknown) =>
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+export interface JoinVoiceOptions {
+  /**
+   * The program's main socket. Voice then rides it instead of opening one of
+   * its own; `leave()` and `kicked` leave it open. A socket that drops ends
+   * the room on the hub, and the room joins again on its next `hello`.
+   */
+  stream?: EventStream;
+  /** `"auto"` (default): the browser's RTCPeerConnection when there is one, werift otherwise. */
+  transport?: VoiceTransportOption;
+  /** Signs the DH key record; see `publishDhKey`. A paired device seated under its master passes the master. */
+  publishAs?: DhSigner;
+}
+
 /**
  * Publishes the DH key, joins the channel's voice room and opens the audio
  * session. One room per client: the hub allows one per identity.
  */
-export async function joinVoice(client: WavvonClient, channelId: string, pins: DhPinStore): Promise<Voice> {
+export async function joinVoice(
+  client: WavvonClient,
+  channelId: string,
+  pins: DhPinStore,
+  opts: JoinVoiceOptions = {},
+): Promise<Voice> {
   await client.requireCapability("channels.voice");
   // Voice transport v3: a hub without it speaks only WebTransport.
   await client.requireCapability("voice.webrtc");
   if (!client.identity.dh) throw new TypeError("this Identity has no DH key; build it with identityFromSeed");
   // Without a published key nobody wraps a voice key to this program and it
   // cannot unwrap theirs: it would be deaf and mute.
-  await publishDhKey(client);
-  // A socket of its own: the hub ties the room to the connection.
-  const voice = new Voice(client, client.connect(), channelId, pins);
+  await publishDhKey(client, { as: opts.publishAs });
+  // The hub ties the room to the connection: the room's own socket unless the
+  // program lends its main one.
+  const voice = new Voice(client, opts.stream ?? client.connect(), channelId, pins, {
+    ownsStream: !opts.stream,
+    transport: resolveTransport(opts.transport),
+  });
   try {
     await voice.start();
   } catch (e) {
@@ -277,7 +311,7 @@ export async function joinVoice(client: WavvonClient, channelId: string, pins: D
 
 /** A joined voice room. Read events with `next()` or `for await`; send from anywhere. */
 export class Voice implements AsyncIterable<VoiceEvent> {
-  private readonly me: string;
+  private me: string;
   private readonly inbox = new Queue<WsEvent>();
   private readonly out = new Queue<VoiceEvent>();
   private readonly dhCache = new Map<string, Uint8Array>();
@@ -300,6 +334,9 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   private lastPosition = -Infinity;
   private tick: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
+  private readonly unsubscribe: () => void;
+  private readonly ownsStream: boolean;
+  private readonly transport: VoiceTransport;
 
   /** @internal use `client.joinVoice`. */
   constructor(
@@ -307,18 +344,24 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     private readonly stream: EventStream,
     channelId: string,
     private readonly pins: DhPinStore,
+    opts: { ownsStream?: boolean; transport?: VoiceTransport } = {},
   ) {
-    this.me = client.identity.publicKey;
+    this.me = client.canonicalPubkey ?? client.identity.publicKey;
     this._channelId = channelId;
-    stream.on("*", (ev) => this.inbox.push(ev));
+    this.ownsStream = opts.ownsStream ?? true;
+    this.transport = opts.transport ?? resolveTransport();
+    this.unsubscribe = stream.on("*", (ev) => this.inbox.push(ev));
   }
 
   /** @internal */
   async start(): Promise<void> {
-    for (;;) {
-      const ev = await this.inbox.next(STEP_TIMEOUT_MS);
-      if (!ev) throw new VoiceError("transport", "socket closed");
-      if (ev.type === "hello") break;
+    // A lent socket that is already open said hello before this room listened.
+    if (this.ownsStream || this.stream.state !== "open") {
+      for (;;) {
+        const ev = await this.inbox.next(STEP_TIMEOUT_MS);
+        if (!ev) throw new VoiceError("transport", "socket closed");
+        if (ev.type === "hello") break;
+      }
     }
     await this.establish(this._channelId);
     this.tick = setInterval(() => this.housekeeping(), 25);
@@ -331,7 +374,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     clearInterval(this.tick);
     this.link?.close();
     this.link = undefined;
-    this.stream.close();
+    this.unsubscribe();
+    if (this.ownsStream) this.stream.close();
     this.inbox.close();
     this.out.close();
   }
@@ -471,6 +515,70 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this.stream.send({ type: "voice_zone_destroy", zone_id: zoneId });
   }
 
+  /** Reports this program's own mute and deafen to the room (`voice_self_state`) and applies them locally as `setMuted` and `setDeafened` do. */
+  setSelfState(muted: boolean, deafened: boolean): void {
+    this.setMuted(muted);
+    this.setDeafened(deafened);
+    this.trySend({ type: "voice_self_state", channel_id: this._channelId, muted, deafened });
+  }
+
+  /** Whispers to `targets` until `stopWhisper`; frames sent meanwhile reach only them. The hub resolves users, channels and roles. */
+  startWhisper(targets: WhisperTarget[]): void {
+    this.stream.send({ type: "voice_whisper_start", targets });
+  }
+
+  stopWhisper(): void {
+    this.stream.send({ type: "voice_whisper_stop" });
+  }
+
+  /** Refuse incoming whispers. Held by the hub per connection, so it outlives the room. */
+  setWhisperOptout(enabled: boolean): void {
+    this.stream.send({ type: "voice_whisper_optout", enabled });
+  }
+
+  /** Asks a moderator for the floor (`POST /channels/{id}/raise-hand`). */
+  raiseHand(): Promise<void> {
+    return ops.raiseHand(this.client, this._channelId);
+  }
+
+  /** Your own hand by default; anyone's with `moderation.mute`. */
+  lowerHand(publicKey: string = this.me): Promise<void> {
+    return ops.lowerHand(this.client, this._channelId, publicKey);
+  }
+
+  raisedHands(): Promise<string[]> {
+    return ops.raisedHands(this.client, this._channelId);
+  }
+
+  /** Gives `publicKey` the floor; they get `talk_granted`. */
+  grantTalk(publicKey: string): Promise<void> {
+    return ops.grantTalk(this.client, this._channelId, publicKey);
+  }
+
+  /** The room's stage; `canPin` is this program's own `voice.stage` here. */
+  listPins(): Promise<VoicePins> {
+    return ops.listPins(this.client, this._channelId);
+  }
+
+  pin(publicKey: string): Promise<void> {
+    return ops.pin(this.client, this._channelId, publicKey);
+  }
+
+  /** Anyone off the stage with `moderation.mute`, or yourself. */
+  unpin(publicKey: string): Promise<void> {
+    return ops.unpin(this.client, this._channelId, publicKey);
+  }
+
+  /** Removes `publicKey` from the room only (`voice.kick`); they may rejoin at once. */
+  kick(publicKey: string): Promise<void> {
+    return ops.kick(this.client, this._channelId, publicKey);
+  }
+
+  /** Asks `publicKey` to move to another channel (they get `move_requested`); the hub moves no one. */
+  requestMove(publicKey: string, targetChannelId: string, eventId?: string): void {
+    this.stream.send({ type: "voice_move", target_pubkey: publicKey, target_channel_id: targetChannelId, event_id: eventId });
+  }
+
   /** `voice_leave`, then the audio session closes. Closing the session alone would not leave the roster. */
   async leave(): Promise<void> {
     if (this.stopped) return;
@@ -480,7 +588,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this.link?.close();
     this.link = undefined;
     // Lets the hub read voice_leave before the socket closes.
-    await sleep(100);
+    if (this.ownsStream) await sleep(100);
     this.shutdown();
   }
 
@@ -539,7 +647,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       if (ev.type === "error" && ev.context === "voice_join") throw new VoiceError("refused", ev.message);
     }
 
-    const offer = await createOffer();
+    const offer = await this.transport.createOffer();
     // What arrives while the answer is awaited is kept, a key bundle above
     // all: dropping it would leave this room unable to open that speaker.
     const deferred: WsEvent[] = [];
@@ -775,6 +883,24 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         this.emit({ type: "position", zoneId, publicKey: who, position });
         break;
       }
+      case "voice_hands":
+        this.emit({ type: "hands", publicKeys: strings(raw.public_keys) });
+        break;
+      case "voice_pins":
+        this.emit({ type: "pins", publicKeys: strings(raw.public_keys) });
+        break;
+      case "voice_participant_self_state":
+        this.emit({
+          type: "self_state",
+          publicKey: str(raw, "public_key"),
+          muted: raw.muted === true,
+          deafened: raw.deafened === true,
+        });
+        break;
+      case "voice_whisper_started":
+      case "voice_whisper_stopped":
+        this.emit({ type: "whisper", publicKey: str(raw, "sender_pubkey"), active: rawType === "voice_whisper_started" });
+        break;
       case "voice_joined":
         break;
       default:

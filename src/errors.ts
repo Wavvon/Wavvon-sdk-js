@@ -22,6 +22,8 @@ export class HubUnavailableError extends WavvonError {
     message: string,
     readonly lastStatus?: number,
     options?: { cause?: unknown },
+    /** What the hub said with `lastStatus`: a slowmode 429 names the wait here. */
+    readonly lastBody?: string,
   ) {
     super(message, options);
   }

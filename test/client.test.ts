@@ -124,4 +124,21 @@ describe("WavvonClient", () => {
     expect(gone).toBeInstanceOf(ReplayUnavailableError);
     expect((gone as ReplayUnavailableError).earliestSeq).toBe(40);
   });
+
+  it("gives a file the time it needs, and holds any other call to the timeout", async () => {
+    const hub = fakeHub([]);
+    const slow = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (req.method !== "POST" || req.url.includes("/auth/")) return hub.fetchImpl(req);
+      await new Promise((r) => setTimeout(r, 80));
+      if (req.signal.aborted) throw req.signal.reason;
+      return new Response(req.headers.get("content-type"));
+    }) as typeof fetch;
+    const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: slow, retry: { ...fast, timeoutMs: 20 } });
+    const form = new FormData();
+    form.append("file", new Blob(["PIXELS"]), "a.png");
+    const sent = await client.rest.POST("/channels/{channel_id}/upload" as never, { body: form, bodySerializer: (b: unknown) => b, parseAs: "text" } as never);
+    expect(String((sent as { data: unknown }).data)).toContain("multipart/form-data");
+    await expect(client.rest.POST("/channels" as never, { body: {} } as never)).rejects.toBeInstanceOf(HubUnavailableError);
+  });
 });

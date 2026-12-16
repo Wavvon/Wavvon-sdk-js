@@ -215,12 +215,15 @@ export class WavvonClient {
   private async authedFetch(input: Request): Promise<Response> {
     const doFetch = this.opts.fetch ?? fetch;
     const idempotent = IDEMPOTENT_METHODS.has(input.method.toUpperCase());
+    // A file takes as long as the connection needs.
+    const type = input.headers.get("content-type");
+    const retry = type && !type.startsWith("application/json") ? { ...this.opts.retry, timeoutMs: Infinity } : this.opts.retry;
     const send = (token: string) =>
       fetchWithRetry((signal) => {
         const req = new Request(input.clone(), { signal });
         req.headers.set("Authorization", `Bearer ${token}`);
         return doFetch(req);
-      }, this.opts.retry, {}, { idempotent });
+      }, retry, {}, { idempotent });
     const { token } = await this.login();
     const res = await send(token);
     if (res.status !== 401) return res;

@@ -7,7 +7,7 @@ export interface RetryOptions {
   baseDelayMs?: number;
   /** Backoff ceiling never grows past this. Default 30 s. */
   maxDelayMs?: number;
-  /** Per-attempt timeout; a timeout counts as transient. Default 15 s. */
+  /** Per-attempt timeout; a timeout counts as transient. Infinity for none. Default 15 s. */
   timeoutMs?: number;
   /** Called before each wait, so a program can show that it is retrying. */
   onRetry?: (info: RetryInfo) => void;
@@ -55,7 +55,8 @@ const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  * Runs `attempt` until it yields a non-transient Response. The hub sends no
  * Retry-After, so the wait is capped exponential backoff with jitter. When the
  * budget runs out this throws HubUnavailableError rather than handing back the
- * last 429/5xx: a transient failure must never be mistaken for an answer.
+ * last 429/5xx: a transient failure must never be mistaken for an answer. What
+ * the hub said with it is on the error.
  *
  * `attempt` may make several requests (login does) and return whichever
  * response decides the outcome.
@@ -68,16 +69,19 @@ export async function fetchWithRetry(
 ): Promise<Response> {
   const maxAttempts = opts.maxAttempts ?? 8;
   const sleep = deps.sleep ?? realSleep;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
   let lastStatus: number | undefined;
+  let lastBody: string | undefined;
   let lastError: unknown;
   for (let n = 1; ; n++) {
     let status: number | undefined;
+    let body: string | undefined;
     let error: unknown;
     try {
-      const res = await attempt(AbortSignal.timeout(opts.timeoutMs ?? 15_000));
+      const res = await attempt(timeoutMs === Infinity ? new AbortController().signal : AbortSignal.timeout(timeoutMs));
       if (!isTransientStatus(res.status)) return res;
       status = res.status;
-      await res.body?.cancel().catch(() => {});
+      body = await res.text().catch(() => undefined);
     } catch (e) {
       if (!isTransientError(e)) throw e;
       error = e;
@@ -90,9 +94,11 @@ export async function fetchWithRetry(
         status !== undefined ? `hub answered ${status} to a write; not repeated` : "hub unreachable during a write; not repeated",
         status,
         { cause: error },
+        body,
       );
     }
     lastStatus = status;
+    lastBody = body;
     lastError = error;
     if (n >= maxAttempts) break;
     const delayMs = backoffDelay(n, opts, deps.random);
@@ -105,5 +111,6 @@ export async function fetchWithRetry(
       : `hub unreachable after ${maxAttempts} attempts`,
     lastStatus,
     { cause: lastError },
+    lastBody,
   );
 }

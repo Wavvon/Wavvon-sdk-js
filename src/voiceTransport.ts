@@ -11,8 +11,6 @@ export { MAX_PACKET } from "./voiceSealer.js";
 export const OPEN_TIMEOUT_MS = 10_000;
 
 export interface Link {
-  /** The platform data channel, when there is one a worker could take over. */
-  readonly channel?: unknown;
   send(packet: Uint8Array): void;
   close(): void;
 }
@@ -24,7 +22,18 @@ export interface LinkHandlers {
 
 export interface PendingOffer {
   sdp: string;
-  accept(answerSdp: string, handlers: LinkHandlers): Promise<Link>;
+  /**
+   * The platform data channel, still connecting: the one moment a browser
+   * lets it be transferred to a Worker (an open channel is not transferable).
+   * Absent on a transport without one.
+   */
+  readonly channel?: unknown;
+  /**
+   * `detached`: the channel now belongs to someone else. Only the peer is
+   * negotiated and watched; the returned link sends nothing and does not wait
+   * for the channel to open.
+   */
+  accept(answerSdp: string, handlers: LinkHandlers, opts?: { detached?: boolean }): Promise<Link>;
   close(): void;
 }
 

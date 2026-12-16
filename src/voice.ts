@@ -233,12 +233,22 @@ export interface JoinVoiceOptions {
   /**
    * `"main"` (default): `sendOpus` seals and sends here. `"worker"`: the app
    * seals in a Worker with `VoiceSealer` (`@wavvon/sdk/voice-sealer`) and
-   * this room does not send audio. Hand it the data channel (`dataChannel`,
-   * transferable), feed it `senderKey()` / `onSenderKey`, and relay what the
-   * worker reports: datagrams to `receive`, speaking edges to `setSpeaking`,
-   * sealed packets it could not send itself to `sendSealed`.
+   * this room does not send audio. Feed the worker `senderKey()` /
+   * `onSenderKey` and relay what it reports: datagrams to `receive`, speaking
+   * edges to `setSpeaking`, sealed packets it could not send itself to
+   * `sendSealed`.
    */
   sendFrom?: "main" | "worker";
+  /**
+   * Called synchronously with the voice data channel while it is still
+   * connecting, on every join and rejoin: the only moment a browser can
+   * transfer it (`worker.postMessage(m, [channel])`). Return `true` once it
+   * is transferred; the room then neither sends nor listens on it, and the
+   * worker owns it, its datagrams (relay them to `receive`) and its opening.
+   * Return `false`, or throw, to keep it here (`sendSealed` then sends).
+   * Never called on a transport without a channel (werift).
+   */
+  onChannel?: (channel: RTCDataChannel) => boolean;
 }
 
 /**
@@ -264,6 +274,7 @@ export async function joinVoice(
     ownsStream: !opts.stream,
     transport: resolveTransport(opts.transport),
     sendFrom: opts.sendFrom,
+    onChannel: opts.onChannel,
   });
   try {
     await voice.start();
@@ -291,6 +302,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   private readonly sealer = new VoiceSealer();
   private readonly keyListeners = new Set<(k: SenderKey) => void>();
   private readonly sendFromWorker: boolean;
+  private readonly onChannel: ((channel: RTCDataChannel) => boolean) | undefined;
   private remote = new Map<string, { key: Uint8Array; salt: Uint8Array }>();
   private marks = new Map<string, bigint>();
   private zoneList: Zone[] = [];
@@ -311,13 +323,14 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     private readonly stream: EventStream,
     channelId: string,
     private readonly pins: DhPinStore,
-    opts: { ownsStream?: boolean; transport?: VoiceTransport; sendFrom?: "main" | "worker" } = {},
+    opts: { ownsStream?: boolean; transport?: VoiceTransport; sendFrom?: "main" | "worker"; onChannel?: (channel: RTCDataChannel) => boolean } = {},
   ) {
     this.me = client.canonicalPubkey ?? client.identity.publicKey;
     this._channelId = channelId;
     this.ownsStream = opts.ownsStream ?? true;
     this.transport = opts.transport ?? resolveTransport();
     this.sendFromWorker = opts.sendFrom === "worker";
+    this.onChannel = opts.onChannel;
     this.unsubscribe = stream.on("*", (ev) => this.inbox.push(ev));
   }
 
@@ -428,16 +441,6 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   onSenderKey(fn: (k: SenderKey) => void): () => void {
     this.keyListeners.add(fn);
     return () => this.keyListeners.delete(fn);
-  }
-
-  /**
-   * The voice data channel, to transfer to a worker (`postMessage(m, [ch])`).
-   * A transferred channel stops delivering here: relay its messages to
-   * `receive`. Undefined on a transport without one (werift) and while not
-   * joined: then the worker returns sealed packets and the app calls `sendSealed`.
-   */
-  get dataChannel(): RTCDataChannel | undefined {
-    return this.link?.channel as RTCDataChannel | undefined;
   }
 
   /** A downlink datagram (`sender_id[2] || type[1] || sealed`) that arrived somewhere other than this thread. */
@@ -660,6 +663,14 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       offer.close();
       throw e;
     }
+    let detached = false;
+    if (this.onChannel && offer.channel !== undefined) {
+      try {
+        detached = this.onChannel(offer.channel as RTCDataChannel) === true;
+      } catch {
+        detached = false;
+      }
+    }
     const link: Link = await offer.accept(answer, {
       onMessage: (p) => this.onDatagram(p),
       onClose: () => {
@@ -668,7 +679,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         // After leave or during a rejoin the close is ours.
         if (this.inRoom) this.fail(new VoiceError("transport", "voice data channel closed"));
       },
-    });
+    }, { detached });
 
     const participants = Array.isArray(joined.participants)
       ? joined.participants.map(participant).filter((p): p is Participant => !!p)

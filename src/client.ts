@@ -10,7 +10,7 @@ import { fetchWithRetry, type RetryOptions } from "./retry.js";
 
 /** Methods a retry cannot turn into a second write (RFC 9110 §9.2.2). */
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"]);
-import { joinVoice, type Voice } from "./voice.js";
+import { joinVoice, type JoinVoiceOptions, type Voice } from "./voice.js";
 import { Dms, type DmsOptions } from "./dm.js";
 
 export type HubInfo = components["schemas"]["HubInfo"] & {
@@ -309,10 +309,54 @@ export class WavvonClient {
   /**
    * Publishes the DH key, joins the channel's voice room on a socket of its
    * own and opens the audio session. Needs `channels.voice` and
-   * `voice.webrtc`, and the optional `werift` package on Node.
+   * `voice.webrtc`; on Node also the optional `werift` package, in a browser
+   * the platform's RTCPeerConnection. Pass `stream` to ride the program's
+   * main socket instead of opening one.
    */
-  joinVoice(channelId: string): Promise<Voice> {
-    return joinVoice(this, channelId, this.dhPins);
+  joinVoice(channelId: string, opts: JoinVoiceOptions = {}): Promise<Voice> {
+    return joinVoice(this, channelId, this.dhPins, opts);
+  }
+
+  /**
+   * Joins a voice room on another hub of an alliance. This hub vouches for
+   * its member with a short-lived grant; the owning hub re-checks it and
+   * admits a voice-only visitor session, on a socket of its own. Needs
+   * `voice.alliance` on both hubs. The returned `Voice` talks to the owning
+   * hub: its REST calls (floor, pins) and DH key lookups go there too.
+   */
+  async joinAllianceVoice(
+    allianceId: string,
+    channelId: string,
+    opts: Omit<JoinVoiceOptions, "stream"> = {},
+  ): Promise<Voice> {
+    await this.requireCapability("voice.alliance");
+    const minted = ok(
+      await this.rest.POST("/alliances/{alliance_id}/voice-grant", {
+        params: { path: { alliance_id: allianceId } },
+        body: { channel_id: channelId },
+      }),
+    );
+    if (!minted?.grant || !minted.owner_hub_url) throw new HubError(200, "voice-grant answered without a grant");
+    const ownerUrl = minted.owner_hub_url.replace(/\/+$/, "");
+    // Ask before signing anything: a hub without alliance voice gets no login from us.
+    const doFetch = this.opts.fetch ?? fetch;
+    const res = await fetchWithRetry((signal) => doFetch(`${ownerUrl}/info`, { signal }), this.opts.retry);
+    if (!res.ok) throw new HubError(res.status, await res.text());
+    if (!((await res.json()) as HubInfo).capabilities?.includes("voice.alliance")) {
+      throw new UnsupportedByHubError("voice.alliance");
+    }
+    const visitor = new WavvonClient({
+      hubUrl: ownerUrl,
+      identity: this.identity,
+      allianceVoiceGrant: minted.grant,
+      hubPublicKey: minted.owner_hub_pubkey,
+      dhPins: this.dhPins,
+      fetch: this.opts.fetch,
+      WebSocket: this.opts.WebSocket,
+      retry: this.opts.retry,
+      authAtFarm: this.opts.authAtFarm,
+    });
+    return joinVoice(visitor, channelId, this.dhPins, opts);
   }
 
   /** E2E DMs on this hub; see `Dms`. Publish the DH key first. */

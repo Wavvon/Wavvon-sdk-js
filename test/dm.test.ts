@@ -212,6 +212,67 @@ describe("Dms", () => {
     expect((await alice.dms.conversations()).map((c) => c.id)).toEqual(["c1"]);
   });
 
+  it("lists with the capabilities the client already holds, without reading /info", async () => {
+    const hub = fakeHub(["list.cursor.lists"]);
+    const infoReads = { n: 0 };
+    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (new URL(url).pathname === "/info") infoReads.n++;
+      return hub.fetchImpl(input, init);
+    }) as typeof fetch;
+    const login = await new WavvonClient({ hubUrl: "http://hub", identity: A, fetch: hub.fetchImpl, retry: fast }).login();
+    const client = new WavvonClient({
+      hubUrl: "http://hub",
+      identity: A,
+      session: login,
+      capabilities: ["list.cursor.lists"],
+      fetch: counting,
+      retry: fast,
+    });
+    await new Dms(client).conversations();
+    expect(infoReads.n).toBe(0);
+  });
+
+  it("re-reads capabilities after hub_updated, and only then", async () => {
+    const hub = fakeHub(["list.cursor.lists"]);
+    const infoReads = { n: 0 };
+    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (new URL(url).pathname === "/info") infoReads.n++;
+      return hub.fetchImpl(input, init);
+    }) as typeof fetch;
+    const sockets: { onmessage: ((ev: { data: unknown }) => void) | null }[] = [];
+    class Socket {
+      readyState = 1;
+      onopen = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onclose = null;
+      onerror = null;
+      constructor(readonly url: string) {
+        sockets.push(this);
+      }
+      send() {}
+      close() {}
+    }
+    const client = new WavvonClient({ hubUrl: "http://hub", identity: A, fetch: counting, retry: fast, WebSocket: Socket });
+    const dms = new Dms(client);
+    await dms.conversations();
+    expect(infoReads.n).toBe(1);
+    await dms.conversations();
+    expect(infoReads.n).toBe(1);
+
+    const stream = client.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    const frame = (o: unknown) => sockets[0]!.onmessage?.({ data: JSON.stringify(o) });
+    frame({ type: "hello", live_seq: 0 });
+    frame({ type: "hub_updated" });
+    stream.close();
+    await dms.conversations();
+    expect(infoReads.n).toBe(2);
+    await dms.conversations();
+    expect(infoReads.n).toBe(2);
+  });
+
   it("sends the explicit plaintext DM signed, and send never does", async () => {
     const hub = fakeHub(["dms.plaintext.v2"]);
     const alice = party(hub, A);

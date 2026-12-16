@@ -93,6 +93,7 @@ const client = new WavvonClient({
   identity: deviceIdentity({ seed, subkeyCert, dhScalar }), // a paired device; or seed: for an ordinary identity
   hubPublicKey,                                            // follow an endorsed key rotation, refuse a stranger
   session: stored,                                         // adopt a stored token: no login until it dies
+  capabilities: storedCaps,                                // /info capabilities already read: no /info until hub_updated
   onSession: (s) => persist(s),                            // every token the client obtains itself
   certifications: (ctx) => gatherFor(ctx.masterPubkey),    // called once per login
   securityNonce, securityLevel,                            // from solveSecurityLevel(pubkey, level)
@@ -219,7 +220,9 @@ them across restarts. The design is
 
 Hubs say what they support in `GET /info` `capabilities`. The SDK checks those
 strings and never compares version numbers. A feature the hub does not
-advertise throws `UnsupportedByHubError`.
+advertise throws `UnsupportedByHubError`. The client reads `/info` once (at
+login, or the first check) or takes the `capabilities` option, and reads it
+again after a `hub_updated` frame on its stream or `client.info(true)`.
 
 | Feature | Capability |
 |---|---|
@@ -238,6 +241,9 @@ Login, REST, the socket and polling need no capability.
 - **A transient failure is never an answer.** 429, 5xx, timeouts and dropped
   connections are retried with capped exponential backoff and jitter. If the
   budget runs out you get `HubUnavailableError`, not an empty list or a 404.
+  `PrefsBlobSync.pull()` follows the same rule: `null` means at least one
+  target answered and none held a readable blob; when no target answered it
+  throws `HubUnavailableError`.
   Set `retry: { maxAttempts: Infinity }` to wait forever.
 - **Sessions renew themselves.** A 401 triggers one fresh login and a retry.
   `client.onStateChange` and `events.onStateChange` show when it is happening.

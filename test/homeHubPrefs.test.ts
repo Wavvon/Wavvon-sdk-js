@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { bytesToHex, hexToBytes } from "../src/bytes.js";
 import {
   HubError,
+  HubUnavailableError,
   PrefsBlobSync,
   buildHomeHubList,
   buildPrefsBlob,
@@ -168,6 +169,25 @@ describe("PrefsBlobSync", () => {
     const good = buildPrefsBlob(masterSeedFromEntropy(entropy), 5, encryptPrefsBlob({ blocked_users: [], voice_settings: {} }, key));
     blobs.set(A, { ...good, ciphertext_hex: good.ciphertext_hex.slice(0, -2) + "00" });
     expect(await sync.pull()).toBeNull();
+  });
+
+  it("throws when no target answered, instead of reporting no blob", async () => {
+    const { fetchImpl } = fakeHubs([A]);
+    const unreachable = "https://gone.example";
+    const sync = new PrefsBlobSync({ entropy, targets: [unreachable], fetch: fetchImpl, retry: { maxAttempts: 1 } });
+    await expect(sync.pull()).rejects.toBeInstanceOf(HubUnavailableError);
+  });
+
+  it("returns null when one target answered 404 and the others were unreachable", async () => {
+    const { fetchImpl } = fakeHubs([A]);
+    const sync = new PrefsBlobSync({ entropy, targets: ["https://gone.example", A], fetch: fetchImpl, retry: { maxAttempts: 1 } });
+    expect(await sync.pull()).toBeNull();
+  });
+
+  it("push still reports false, not a throw, when every target is unreachable", async () => {
+    const { fetchImpl } = fakeHubs([A]);
+    const sync = new PrefsBlobSync({ entropy, targets: ["https://gone.example"], fetch: fetchImpl, retry: { maxAttempts: 1 } });
+    expect(await sync.push({})).toBe(false);
   });
 
   it("a read-only device cannot write", async () => {

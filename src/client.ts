@@ -50,6 +50,13 @@ export interface WavvonClientOptions {
    */
   session?: Session;
   /**
+   * The hub's `/info` `capabilities` as the program already read them (kept
+   * with a stored session, say). Capability checks use them instead of
+   * reading `/info` until the hub announces a change (`hub_updated` on the
+   * stream) or `info(true)` re-reads it.
+   */
+  capabilities?: readonly string[];
+  /**
    * Fires with every session the client obtains by logging in (not for an
    * adopted one), so the program can persist the new token.
    */
@@ -99,6 +106,8 @@ export class WavvonClient {
   private _hubPublicKey: string | undefined;
   private loggingIn: Promise<Session> | undefined;
   private infoCache: HubInfo | undefined;
+  private capsCache: readonly string[] | undefined;
+  private infoStale = false;
   private _state: SessionState = "signed-out";
   private stateHandlers = new Set<(s: SessionState) => void>();
   private readonly dhPins: DhPinStore;
@@ -110,6 +119,7 @@ export class WavvonClient {
     else throw new TypeError("WavvonClient needs a seed or an identity");
     this.dhPins = opts.dhPins ?? new Map<string, string>();
     this._hubPublicKey = opts.hubPublicKey;
+    this.capsCache = opts.capabilities ? [...opts.capabilities] : undefined;
     if (opts.session) {
       this._session = { ...opts.session };
       this._state = "ready";
@@ -211,15 +221,17 @@ export class WavvonClient {
     return send((await this.relogin(token)).token);
   }
 
-  /** GET /info, cached; `refresh` re-reads it. */
+  /** GET /info, cached until `hub_updated`; `refresh` re-reads it. */
   async info(refresh = false): Promise<HubInfo> {
-    if (!this.infoCache || refresh) {
+    if (!this.infoCache || refresh || this.infoStale) {
       const doFetch = this.opts.fetch ?? fetch;
       const res = await fetchWithRetry((signal) => doFetch(`${this.hubUrl}/info`, { signal }), this.opts.retry);
       if (!res.ok) throw new HubError(res.status, await res.text());
       const info = (await res.json()) as HubInfo;
       this.followKeyRotation(info);
       this.infoCache = info;
+      this.capsCache = info.capabilities ?? [];
+      this.infoStale = false;
     }
     return this.infoCache;
   }
@@ -236,6 +248,7 @@ export class WavvonClient {
 
   /** Whether the hub advertises `name`. Capabilities, never versions. */
   async hasCapability(name: string): Promise<boolean> {
+    if (this.capsCache && !this.infoStale) return this.capsCache.includes(name);
     return ((await this.info()).capabilities ?? []).includes(name);
   }
 
@@ -390,6 +403,9 @@ export class WavvonClient {
         },
         WebSocket: WS,
         retry: this.opts.retry,
+        onEvent: (event) => {
+          if (event.type === "hub_updated") this.infoStale = true;
+        },
       },
       opts,
     );

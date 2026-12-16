@@ -155,18 +155,24 @@ export class PrefsBlobSync {
   /**
    * The highest-versioned blob any target holds, decrypted. A blob whose
    * signature does not verify, or that does not open, is skipped: the hub is
-   * not trusted to hold it faithfully. An unreachable hub is skipped too, so a
-   * `null` means "nothing readable anywhere", not "nothing exists".
+   * not trusted to hold it faithfully. A hub that cannot be read (unreachable,
+   * or refusing) is skipped, but `null` needs at least one target to have
+   * answered: when none did, this throws `HubUnavailableError`, so "no blob
+   * anywhere" is never concluded from an outage.
    */
   async pull(): Promise<PrefsSnapshot | null> {
     let best: PrefsSnapshot | null = null;
+    let answered = false;
+    let lastError: unknown;
     for (const hub of this.opts.targets) {
       let blob: SignedPrefsBlob | null;
       try {
         blob = await getPrefsBlob(hub, this.masterPubkey, this.opts);
-      } catch {
+      } catch (e) {
+        lastError = e;
         continue;
       }
+      answered = true;
       if (!blob || blob.master_pubkey !== this.masterPubkey || !verifyPrefsBlob(blob)) continue;
       if (best && blob.blob_version <= best.version) continue;
       try {
@@ -174,6 +180,10 @@ export class PrefsBlobSync {
       } catch {
         continue;
       }
+    }
+    if (!answered) {
+      const status = lastError instanceof HubUnavailableError ? lastError.lastStatus : lastError instanceof HubError ? lastError.status : undefined;
+      throw new HubUnavailableError("no prefs blob target answered", status, { cause: lastError });
     }
     if (best && best.version >= this.version) {
       this.version = best.version;
@@ -207,7 +217,11 @@ export class PrefsBlobSync {
       this.base = contents;
       return true;
     }
-    await this.pull();
+    try {
+      await this.pull();
+    } catch (e) {
+      if (!(e instanceof HubUnavailableError)) throw e;
+    }
     return false;
   }
 }

@@ -392,6 +392,8 @@ export interface EventStreamDeps {
   reauthenticate: () => Promise<void>;
   WebSocket: WebSocketCtor;
   retry?: RetryOptions;
+  /** Sees every event before the subscribers do. */
+  onEvent?: (event: WsEvent) => void;
 }
 
 export interface EventStreamOptions {
@@ -574,6 +576,7 @@ export class EventStream {
   }
 
   private emit(event: WsEvent) {
+    this.deps.onEvent?.(event);
     for (const key of [event.type, "*"]) {
       for (const fn of this.handlers.get(key) ?? []) (fn as Handler<WsEvent>)(event);
     }

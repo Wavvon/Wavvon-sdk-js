@@ -63,6 +63,35 @@ describe("WavvonClient", () => {
     expect(states).toEqual(["authenticating", "ready", "authenticating", "ready"]);
   });
 
+  it("does not repeat a refused login on every request, but login() tries at once", async () => {
+    const hub = fakeHub([]);
+    let banned = false;
+    let verifies = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/auth/verify")) {
+        verifies++;
+        if (banned) return new Response("banned", { status: 403 });
+      }
+      return hub.fetchImpl(input, init);
+    }) as typeof fetch;
+    const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fetchImpl, retry: fast });
+    await client.login();
+    hub.revoke();
+    banned = true;
+    for (let i = 0; i < 5; i++) await expect(client.rest.GET("/channels")).rejects.toMatchObject({ status: 403 });
+    expect(verifies).toBe(2);
+    const stream = client.connect();
+    await new Promise<void>((resolve) => stream.onStateChange((s) => s === "closed" && resolve()));
+    expect(stream.endedBy?.status).toBe(403);
+    expect(verifies).toBe(2);
+    await expect(client.login()).rejects.toMatchObject({ status: 403 });
+    expect(verifies).toBe(3);
+    banned = false;
+    await client.login();
+    expect((await client.rest.GET("/channels")).data).toHaveLength(1);
+  });
+
   it("retries 429 and fails loudly once the budget is spent", async () => {
     const hub = fakeHub([]);
     const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: hub.fetchImpl, retry: { ...fast, maxAttempts: 3 } });

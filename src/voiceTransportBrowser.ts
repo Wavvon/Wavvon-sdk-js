@@ -97,6 +97,7 @@ export function browserTransport(ctor?: PeerCtor): VoiceTransport {
             throw new VoiceError("transport", `voice data channel did not open: ${String(e)}`);
           }
           return {
+            channel: dc,
             send(packet) {
               if (dc.readyState === "open") dc.send(packet as Uint8Array<ArrayBuffer>);
             },

@@ -26,6 +26,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./voice-sealer": {
+      "types": "./dist/voiceSealer.d.ts",
+      "import": "./dist/voiceSealer.js"
+    },
     "./package.json": "./package.json"
   },
   "sideEffects": false,

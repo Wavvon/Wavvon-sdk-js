@@ -7,11 +7,12 @@
 // join) and the platform's own RTCPeerConnection for a browser
 // (voiceTransportBrowser.ts); voiceTransportSelect.ts picks one.
 
-/** A packet that still fits one SCTP chunk in a 1280-byte path MTU; a split one is lost whole if any piece is. */
-export const MAX_PACKET = 1200;
+export { MAX_PACKET } from "./voiceSealer.js";
 export const OPEN_TIMEOUT_MS = 10_000;
 
 export interface Link {
+  /** The platform data channel, when there is one a worker could take over. */
+  readonly channel?: unknown;
   send(packet: Uint8Array): void;
   close(): void;
 }

@@ -157,6 +157,7 @@ export {
   ok,
   type AppCommand,
   type AppNeed,
+  type AllianceVoiceGrant,
   type AppNeedStatus,
   type AppProfile,
   type AppRegistration,
@@ -303,17 +304,16 @@ export {
 export {
   Voice,
   joinVoice,
-  opusDurationUs,
   voiceKeyUnwrap,
   voiceKeyWrap,
   voicePacketOpen,
-  voicePacketSeal,
   type AudioFrame,
   type JoinVoiceOptions,
   type Participant,
   type VoiceEvent,
   type Zone,
 } from "./voice.js";
+export { VoiceSealer, opusDurationUs, voicePacketSeal, type SenderKey, type Slot } from "./voiceSealer.js";
 export { MAX_PACKET as MAX_VOICE_PACKET, type Link, type LinkHandlers, type PendingOffer, type VoiceTransport, type VoiceTransportOption } from "./voiceTransport.js";
 export { browserTransport } from "./voiceTransportBrowser.js";
 export { weriftTransport } from "./voiceTransportWerift.js";

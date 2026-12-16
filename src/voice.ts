@@ -240,11 +240,12 @@ export interface JoinVoiceOptions {
    */
   sendFrom?: "main" | "worker";
   /**
-   * Called synchronously with the voice data channel while it is still
-   * connecting, on every join and rejoin: the only moment a browser can
-   * transfer it (`worker.postMessage(m, [channel])`). Return `true` once it
-   * is transferred; the room then neither sends nor listens on it, and the
-   * worker owns it, its datagrams (relay them to `receive`) and its opening.
+   * Called synchronously with the voice data channel the moment it is
+   * created, on every join and rejoin: the only moment a browser can transfer
+   * it (`worker.postMessage(m, [channel])`; later is a DataCloneError). Return
+   * `true` once it is transferred; the room then neither sends nor listens on
+   * it, and the worker owns it, its datagrams (relay them to `receive`) and
+   * its opening.
    * Return `false`, or throw, to keep it here (`sendSealed` then sends).
    * Never called on a transport without a channel (werift).
    */
@@ -642,7 +643,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       if (ev.type === "error" && ev.context === "voice_join") throw new VoiceError("refused", ev.message);
     }
 
-    const offer = await this.transport.createOffer();
+    const offer = await this.transport.createOffer({ onChannel: this.onChannel as ((channel: unknown) => boolean) | undefined });
     // What arrives while the answer is awaited is kept, a key bundle above
     // all: dropping it would leave this room unable to open that speaker.
     const deferred: WsEvent[] = [];
@@ -663,14 +664,6 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       offer.close();
       throw e;
     }
-    let detached = false;
-    if (this.onChannel && offer.channel !== undefined) {
-      try {
-        detached = this.onChannel(offer.channel as RTCDataChannel) === true;
-      } catch {
-        detached = false;
-      }
-    }
     const link: Link = await offer.accept(answer, {
       onMessage: (p) => this.onDatagram(p),
       onClose: () => {
@@ -679,7 +672,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         // After leave or during a rejoin the close is ours.
         if (this.inRoom) this.fail(new VoiceError("transport", "voice data channel closed"));
       },
-    }, { detached });
+    });
 
     const participants = Array.isArray(joined.participants)
       ? joined.participants.map(participant).filter((p): p is Participant => !!p)

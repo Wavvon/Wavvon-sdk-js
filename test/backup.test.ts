@@ -96,3 +96,45 @@ describe("recovery phrase", () => {
     expect(() => phraseToSeed(words.join(" "))).toThrow();
   });
 });
+
+describe("KDF bounds a file may ask for", () => {
+  const backup = (kdf_params: unknown) =>
+    JSON.stringify({ version: 1, kdf: "argon2id", kdf_params, salt: "AAEC", nonce: "EBESExQVFhcYGRob", ciphertext: "AAAA" });
+  const archive = (kdf: Record<string, unknown>) =>
+    JSON.stringify({
+      format: "wavvon-archive",
+      version: 1,
+      kdf: { alg: "argon2id", salt: "AAEC", ...kdf },
+      cipher: { alg: "aes-256-gcm", nonce: "EBESExQVFhcYGRob" },
+      ciphertext: "AAAA",
+    });
+  const over = [
+    { m: (1 << 20) + 1, t: 3, p: 1 },
+    { m: 65536, t: 17, p: 1 },
+    { m: 65536, t: 3, p: 17 },
+    { m: 65536, t: 0, p: 1 },
+    { m: 4, t: 3, p: 1 },
+    { m: 65536.5, t: 3, p: 1 },
+  ];
+
+  it("refuses a backup before deriving anything", async () => {
+    for (const k of over) {
+      const started = Date.now();
+      await expect(decryptBackup(backup(k), PASSPHRASE)).rejects.toMatchObject({ kind: "unsupported_backup_format" });
+      expect(Date.now() - started).toBeLessThan(1000);
+    }
+  });
+
+  it("refuses an archive before deriving anything", async () => {
+    for (const k of over) {
+      const started = Date.now();
+      await expect(decryptArchive(archive(k), PASSPHRASE)).rejects.toMatchObject({ kind: "unsupported_archive_format" });
+      expect(Date.now() - started).toBeLessThan(1000);
+    }
+  });
+
+  it("still opens a file at the bounds' edge as a decrypt failure, not a refusal", async () => {
+    await expect(decryptBackup(backup({ m: 8, t: 16, p: 1 }), PASSPHRASE)).rejects.toMatchObject({ kind: "decrypt_failed" });
+    await expect(decryptArchive(archive({ m: 8, t: 16, p: 1 }), PASSPHRASE)).rejects.toMatchObject({ kind: "decrypt_failed" });
+  });
+});

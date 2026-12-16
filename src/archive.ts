@@ -2,6 +2,7 @@ import { gcm } from "@noble/ciphers/aes.js";
 import { argon2idAsync } from "@noble/hashes/argon2.js";
 import { base64ToBytes, bytesToBase64, utf8 } from "./bytes.js";
 import { BackupError } from "./errors.js";
+import { kdfParamsAcceptable } from "./kdfBounds.js";
 import type { SaltNonce } from "./backup.js";
 
 // The envelope around the personal-data archive (data-export.md 0): the same
@@ -55,7 +56,8 @@ export async function decryptArchive(fileText: string, passphrase: string): Prom
     cipher?.alg !== "aes-256-gcm" ||
     typeof kdf.salt !== "string" ||
     typeof cipher.nonce !== "string" ||
-    typeof env.ciphertext !== "string"
+    typeof env.ciphertext !== "string" ||
+    !kdfParamsAcceptable(kdf.m, kdf.t, kdf.p)
   ) {
     throw new BackupError("unsupported_archive_format");
   }

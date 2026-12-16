@@ -216,6 +216,41 @@ are pinned in memory; pass `dhPins` (anything with `get` and `set`) to keep
 them across restarts. The design is
 [sdk-voice.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk-voice.md).
 
+## Screen share and camera
+
+Browser (or webview) only: both carry the platform's `MediaStream`. Capture stays
+with the program.
+
+```ts
+import { CameraMesh, StreamRtc } from "@wavvon/sdk";
+
+const streams = new StreamRtc(events, { onFailed: (streamId, role) => {} });
+const screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+const share = streams.share(channelId, screen, { maxKbps: 4000, onEnded: () => {} });
+await share.ready;                                   // rejects with the hub's reason
+share.stop();
+
+events.on("screen_share_started", async (s) => {
+  video.srcObject = await streams.view(s.stream_id, s.has_audio);
+});
+
+// Before joining the voice room: the hub lists the open cameras once, at join.
+const cameras = new CameraMesh(events, channelId, {
+  publicKey,                                         // the key the hub seats you under
+  onStream: (key, stream) => {},
+  onGone: (key) => {},
+  onRefused: (message) => {},                        // the camera is already off again
+});
+cameras.enable(await navigator.mediaDevices.getUserMedia({ video: true }));
+```
+
+`events` is the client's `EventStream`. A program that owns its socket passes a
+`send` function instead and feeds the hub's messages to `handle`. Screen shares go
+through the hub; cameras are peer to peer, and find each other through Google's
+public STUN server unless you pass `iceServers`. A new socket holds none of the
+old one's shares and views: start them again after a reconnect. A camera comes back
+by itself once the room is joined again.
+
 ## Capabilities each feature needs
 
 Hubs say what they support in `GET /info` `capabilities`. The SDK checks those
@@ -233,6 +268,7 @@ again after a `hub_updated` frame on its stream or `client.info(true)`.
 | Paging bans, mutes, invites, pending, conversations, pins, polls | `list.cursor.lists` |
 | `ping` / `pong` over the socket | `ws.ping` |
 | `joinVoice` | `channels.voice` and `voice.webrtc` |
+| `StreamRtc` (not checked by the SDK: ask `client.hasCapability` first) | `streams.webrtc` |
 
 Login, REST, the socket and polling need no capability.
 

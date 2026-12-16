@@ -42,7 +42,7 @@ GitHub Actions workflow files: explain choices in the commit message.
      types, with `voiceTransportBrowser.ts` (native RTCPeerConnection) and
      `voiceTransportWerift.ts` (Node, optional peer dependency loaded on join
      through a variable specifier so no bundler pulls it; `test/voiceBundle.test.ts`
-     guards that), `voiceTransportSelect.ts`; `voiceOps.ts` the floor, pins and kick REST calls.
+     guards that), `voiceTransportSelect.ts`; `voiceOps.ts` the floor, pins and kick REST calls; `voiceSealer.ts` the worker-safe frame sealer (entry `@wavvon/sdk/voice-sealer`, Uint8Array only, guarded by `test/voiceBundle.test.ts`).
    - Tier 2 identity: `master.ts` master seed / DH scalar / prefs key, `identityWire.ts` cert, revocation, pairing and recovery bytes, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert REST, `recovery.ts` recovery REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages, `homeHub.ts` the home-hub designation, `prefsBlob.ts` the encrypted prefs blob and `PrefsBlobSync` (pull/push protocol, no app state). Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating). The one exception is `registerDeviceCert`/`ensureSelfDeviceCert`: the hub requires the session of the very key the cert names, so they take a logged-in `WavvonClient`, not a URL. Vectors: `test/identityVectors.test.ts`.
 3. **Conformance** - `test/conformance.test.ts` reads Wavvon-server
    `crates/identity/wire-vectors.json` (default path `../../server/...`, or

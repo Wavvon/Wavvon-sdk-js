@@ -16,7 +16,8 @@ import type { WavvonClient } from "./client.js";
 import { peerDhKey, publishDhKey, type DhPinStore, type DhSigner } from "./dh.js";
 import { DhKeyChangedError, DhKeyUnsignedError, RecipientHasNoKeyError, VoiceError } from "./errors.js";
 import type { ClientMessage, EventStream, WsEvent } from "./events.js";
-import { MAX_PACKET, type Link, type VoiceTransport, type VoiceTransportOption } from "./voiceTransport.js";
+import { VoiceSealer, type SenderKey } from "./voiceSealer.js";
+import type { Link, VoiceTransport, VoiceTransportOption } from "./voiceTransport.js";
 import { resolveTransport } from "./voiceTransportSelect.js";
 import * as ops from "./voiceOps.js";
 import type { VoicePins, WhisperTarget } from "./voiceOps.js";
@@ -31,12 +32,6 @@ const HEADER_LEN = 16;
 function u32be(n: number): Uint8Array {
   const b = new Uint8Array(4);
   new DataView(b.buffer).setUint32(0, n, false);
-  return b;
-}
-
-function u64be(n: bigint): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, n, false);
   return b;
 }
 
@@ -69,19 +64,6 @@ export function voiceKeyUnwrap(
   return { senderKey: p.slice(0, 32), nonceSalt: p.slice(32, 36), keyId: view(p).getUint32(36, false) };
 }
 
-/** `key_id[4] || ctr[8] || ts[4]` in clear (and as AAD), then AES-256-GCM(opus). */
-export function voicePacketSeal(
-  senderKey: Uint8Array,
-  nonceSalt: Uint8Array,
-  keyId: number,
-  ctr: bigint,
-  ts: number,
-  opus: Uint8Array,
-): Uint8Array {
-  const header = concatBytes(u32be(keyId), u64be(ctr), u32be(ts));
-  return concatBytes(header, gcm(senderKey, concatBytes(nonceSalt, u64be(ctr)), header).encrypt(opus));
-}
-
 export function voicePacketOpen(
   senderKey: Uint8Array,
   nonceSalt: Uint8Array,
@@ -95,37 +77,10 @@ export function voicePacketOpen(
   return { keyId: v.getUint32(0, false), ctr: v.getBigUint64(4, false), ts: v.getUint32(12, false), opus };
 }
 
-/**
- * Duration of an Opus packet in microseconds, from its TOC byte (RFC 6716
- * 3.1). The SDK sends only 20 ms packets: the desktop decoder's output buffer
- * holds 20 ms, so a 40 or 60 ms packet fails to decode on every desktop listener.
- */
-export function opusDurationUs(packet: Uint8Array): number {
-  const toc = packet[0];
-  if (toc === undefined) throw new Error("empty packet");
-  const config = toc >> 3;
-  const frameUs =
-    config <= 11 ? [10_000, 20_000, 40_000, 60_000][config % 4]! : config <= 15 ? [10_000, 20_000][config % 2]! : [2_500, 5_000, 10_000, 20_000][config % 4]!;
-  let frames: number;
-  if ((toc & 3) === 0) frames = 1;
-  else if ((toc & 3) !== 3) frames = 2;
-  else {
-    const n = packet[1];
-    if (n === undefined) throw new Error("code-3 packet without a frame count");
-    frames = n & 0x3f;
-  }
-  if (frames === 0) throw new Error("packet declares zero frames");
-  return frameUs * frames;
-}
-
 // ---------------------------------------------------------------------------
 // The room
 // ---------------------------------------------------------------------------
 
-const FRAME_MS = 20;
-const FRAME_SAMPLES = 960;
-/** A program this far behind is re-anchored instead of bursting to catch up. */
-const MAX_LAG_FRAMES = 3;
 /** More than one position every 50 ms risks the hub's silent 30 ms rate drop. */
 const POSITION_EVERY_MS = 50;
 const SPEAKING_IDLE_MS = 200;
@@ -275,6 +230,15 @@ export interface JoinVoiceOptions {
   transport?: VoiceTransportOption;
   /** Signs the DH key record; see `publishDhKey`. A paired device seated under its master passes the master. */
   publishAs?: DhSigner;
+  /**
+   * `"main"` (default): `sendOpus` seals and sends here. `"worker"`: the app
+   * seals in a Worker with `VoiceSealer` (`@wavvon/sdk/voice-sealer`) and
+   * this room does not send audio. Hand it the data channel (`dataChannel`,
+   * transferable), feed it `senderKey()` / `onSenderKey`, and relay what the
+   * worker reports: datagrams to `receive`, speaking edges to `setSpeaking`,
+   * sealed packets it could not send itself to `sendSealed`.
+   */
+  sendFrom?: "main" | "worker";
 }
 
 /**
@@ -299,6 +263,7 @@ export async function joinVoice(
   const voice = new Voice(client, opts.stream ?? client.connect(), channelId, pins, {
     ownsStream: !opts.stream,
     transport: resolveTransport(opts.transport),
+    sendFrom: opts.sendFrom,
   });
   try {
     await voice.start();
@@ -322,12 +287,14 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   private muted = false;
   private deafened = false;
   private rosterMap = new Map<number, Participant>();
-  private own = { key: new Uint8Array(32), salt: new Uint8Array(4), keyId: 0, ctr: 0n };
+  private own: SenderKey = { key: new Uint8Array(32), salt: new Uint8Array(4), keyId: 0 };
+  private readonly sealer = new VoiceSealer();
+  private readonly keyListeners = new Set<(k: SenderKey) => void>();
+  private readonly sendFromWorker: boolean;
   private remote = new Map<string, { key: Uint8Array; salt: Uint8Array }>();
   private marks = new Map<string, bigint>();
   private zoneList: Zone[] = [];
   private link: Link | undefined;
-  private pacing: { next: number; ts: number } | undefined;
   private speaking = false;
   private lastSend = 0;
   private position: { zoneId: string; position: number[] } | undefined;
@@ -344,12 +311,13 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     private readonly stream: EventStream,
     channelId: string,
     private readonly pins: DhPinStore,
-    opts: { ownsStream?: boolean; transport?: VoiceTransport } = {},
+    opts: { ownsStream?: boolean; transport?: VoiceTransport; sendFrom?: "main" | "worker" } = {},
   ) {
     this.me = client.canonicalPubkey ?? client.identity.publicKey;
     this._channelId = channelId;
     this.ownsStream = opts.ownsStream ?? true;
     this.transport = opts.transport ?? resolveTransport();
+    this.sendFromWorker = opts.sendFrom === "worker";
     this.unsubscribe = stream.on("*", (ev) => this.inbox.push(ev));
   }
 
@@ -435,43 +403,67 @@ export class Voice implements AsyncIterable<VoiceEvent> {
    * is re-anchored, `ts` jumping by the slots it missed.
    */
   async sendOpus(packet: Uint8Array): Promise<void> {
-    let us: number;
-    try {
-      us = opusDurationUs(packet);
-    } catch (e) {
-      throw new VoiceError("bad_frame", (e as Error).message);
-    }
-    if (us !== 20_000) throw new VoiceError("bad_frame", `${us / 1000} ms, not 20 ms`);
+    if (this.sendFromWorker) throw new VoiceError("bad_frame", "this room was joined with sendFrom: \"worker\"; seal with VoiceSealer");
+    this.sealer.check(packet);
     if (!this.inRoom) throw new VoiceError("not_in_room", "not in a voice room");
     if (!this._maySpeak) throw new VoiceError("may_not_speak", "this program may not speak in this room");
-    // The hub adds the 3-byte relay prefix on the way out.
-    if (HEADER_LEN + packet.length + 16 + 3 > MAX_PACKET) {
-      throw new VoiceError("packet_too_large", `a ${packet.length}-byte packet does not fit one SCTP chunk`);
-    }
-    const now = performance.now();
-    const p = (this.pacing ??= { next: now, ts: 0 });
-    if (now > p.next + FRAME_MS * MAX_LAG_FRAMES) {
-      const missed = Math.floor((now - p.next) / FRAME_MS);
-      p.ts = (p.ts + FRAME_SAMPLES * missed) >>> 0;
-      p.next = now;
-    }
-    const slot = p.next;
-    const ts = p.ts;
-    p.next += FRAME_MS;
-    p.ts = (p.ts + FRAME_SAMPLES) >>> 0;
+    const { slot, ts } = this.sealer.schedule(performance.now());
     const wait = slot - performance.now();
     if (wait > 0) await sleep(wait);
 
     if (!this.inRoom || !this.link) throw new VoiceError("not_in_room", "not in a voice room");
     if (this.muted) return;
-    const { key, salt, keyId, ctr } = this.own;
-    this.own.ctr++;
-    const started = !this.speaking;
-    this.speaking = true;
+    const sealed = this.sealer.seal(packet, ts);
+    this.setSpeaking(true);
     this.lastSend = performance.now();
-    const sealed = voicePacketSeal(key, salt, keyId, ctr, ts, packet);
-    if (started) this.stream.send({ type: "voice_speaking", channel_id: this._channelId, speaking: true });
     this.link.send(sealed);
+  }
+
+  /** With `sendFrom: "worker"`: the sender key now in force. Copies; the worker's `VoiceSealer.setKey` takes it. */
+  senderKey(): SenderKey {
+    return { key: this.own.key.slice(), salt: this.own.salt.slice(), keyId: this.own.keyId };
+  }
+
+  /** Called with every new sender key (join, rejoin, a participant leaving). Returns the unsubscribe. */
+  onSenderKey(fn: (k: SenderKey) => void): () => void {
+    this.keyListeners.add(fn);
+    return () => this.keyListeners.delete(fn);
+  }
+
+  /**
+   * The voice data channel, to transfer to a worker (`postMessage(m, [ch])`).
+   * A transferred channel stops delivering here: relay its messages to
+   * `receive`. Undefined on a transport without one (werift) and while not
+   * joined: then the worker returns sealed packets and the app calls `sendSealed`.
+   */
+  get dataChannel(): RTCDataChannel | undefined {
+    return this.link?.channel as RTCDataChannel | undefined;
+  }
+
+  /** A downlink datagram (`sender_id[2] || type[1] || sealed`) that arrived somewhere other than this thread. */
+  receive(datagram: Uint8Array): void {
+    this.onDatagram(datagram);
+  }
+
+  /** A packet sealed elsewhere, sent here because the worker could not own the channel. */
+  sendSealed(sealed: Uint8Array): void {
+    if (!this.inRoom || !this.link || this.muted) return;
+    this.lastSend = performance.now();
+    this.link.send(sealed);
+  }
+
+  /** Speaking edges of a program that seals elsewhere (`sendOpus` reports its own). Sends `voice_speaking` once per change. */
+  setSpeaking(speaking: boolean): void {
+    if (this.speaking === speaking) return;
+    this.speaking = speaking;
+    this.trySend({ type: "voice_speaking", channel_id: this._channelId, speaking });
+  }
+
+  /** The worker lost the channel it owns: ends the room's audio as a closed channel would. */
+  channelClosed(): void {
+    if (!this.link) return;
+    this.link = undefined;
+    if (this.inRoom) this.fail(new VoiceError("transport", "voice data channel closed"));
   }
 
   /**
@@ -690,13 +682,13 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this._senderId = senderId;
     // The key id never goes back: a rejoin must not reuse a (sender, key_id)
     // pair whose replay watermark listeners still hold.
-    this.own = { key: randomBytes(32), salt: randomBytes(4), keyId: this.own.keyId + 1, ctr: 0n };
+    this.newKey();
     // A hub without `voice.talk` omits the field; absence is not "muted".
     this._maySpeak = joined.may_speak !== false;
     this.rosterMap = new Map(participants.map((p) => [p.senderId, p]));
     this.remote.clear();
     this.marks.clear();
-    this.pacing = undefined;
+    this.sealer.resetPacing();
     this.speaking = false;
     this.link = link;
     this.inRoom = true;
@@ -770,8 +762,10 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this.remote.set(`${from}/${k.keyId}`, { key: k.senderKey, salt: k.nonceSalt });
   }
 
-  private rotate() {
-    this.own = { key: randomBytes(32), salt: randomBytes(4), keyId: this.own.keyId + 1, ctr: 0n };
+  private newKey() {
+    this.own = { key: randomBytes(32), salt: randomBytes(4), keyId: this.own.keyId + 1 };
+    this.sealer.setKey(this.own);
+    for (const fn of this.keyListeners) fn(this.senderKey());
   }
 
   private handleEvent(ev: WsEvent) {
@@ -803,7 +797,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         }
         for (const r of [...this.remote.keys()]) if (r.startsWith(`${left}/`)) this.remote.delete(r);
         // Whoever left kept the key: a new one for the rest.
-        this.rotate();
+        this.newKey();
         this.emit({ type: "roster", participants: this.roster() });
         void this.offerTo(this.roster().map((p) => p.publicKey).filter((k) => k !== this.me));
         break;
@@ -940,7 +934,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   private housekeeping() {
     if (!this.inRoom) return;
     const now = performance.now();
-    if (this.speaking && now - this.lastSend > SPEAKING_IDLE_MS) {
+    if (!this.sendFromWorker && this.speaking && now - this.lastSend > SPEAKING_IDLE_MS) {
       this.speaking = false;
       this.trySend({ type: "voice_speaking", channel_id: this._channelId, speaking: false });
     }

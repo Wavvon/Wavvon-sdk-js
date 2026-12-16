@@ -6,6 +6,7 @@ import {
   browserTransport,
   identityFromSeed,
   resolveTransport,
+  voicePacketOpen,
   type ClientMessage,
   type EventStream,
   type VoiceEvent,
@@ -268,6 +269,16 @@ describe("joinAllianceVoice", () => {
     return new WavvonClient({ hubUrl: "https://home.test", seed: "0b".repeat(32), session: seat, fetch: fetchFn });
   }
 
+  it("uses a pre-minted grant without minting another", async () => {
+    const log: string[] = [];
+    const c = client([], log);
+    const grant = await c.mintAllianceVoiceGrant("al1", "ch9");
+    expect(grant).toEqual({ grant: { payload: {}, signature: "s" }, ownerHubUrl: "https://owner.test/", ownerHubPubkey: "ff" });
+    log.length = 0;
+    await expect(c.joinAllianceVoice("al1", "ch9", { grant })).rejects.toBeInstanceOf(UnsupportedByHubError);
+    expect(log).toEqual(["GET https://home.test/info", "GET https://owner.test/info"]);
+  });
+
   it("mints a grant on the home hub and asks the owner what it does", async () => {
     const log: string[] = [];
     await expect(client([], log).joinAllianceVoice("al1", "ch9")).rejects.toBeInstanceOf(UnsupportedByHubError);
@@ -276,5 +287,68 @@ describe("joinAllianceVoice", () => {
       "POST https://home.test/alliances/al1/voice-grant",
       "GET https://owner.test/info",
     ]);
+  });
+});
+
+describe("Voice sendFrom worker", () => {
+  async function workerRoom() {
+    const stream = new FakeStream();
+    const me = identityFromSeed("0a".repeat(32));
+    const client = { identity: me, canonicalPubkey: me.publicKey, rest: {} } as unknown as WavvonClient;
+    const voice = new Voice(client, stream as unknown as EventStream, "ch1", new Map(), {
+      ownsStream: false,
+      transport: fakeTransport(),
+      sendFrom: "worker",
+    });
+    const keys: { keyId: number }[] = [];
+    voice.onSenderKey((k) => keys.push(k));
+    await voice.start();
+    return { stream, voice, keys };
+  }
+
+  it("exposes the channel and the key, and does not send audio itself", async () => {
+    const { voice, keys } = await workerRoom();
+    expect(voice.dataChannel).toBe(FakePeer.last.channel);
+    expect(keys.map((k) => k.keyId)).toEqual([1]);
+    const k = voice.senderKey();
+    expect([k.key.length, k.salt.length, k.keyId]).toEqual([32, 4, 1]);
+    await expect(voice.sendOpus(Uint8Array.of(0x08, 1))).rejects.toThrow(/sendFrom/);
+    expect(FakePeer.last.channel.sent).toEqual([]);
+    await voice.leave();
+  });
+
+  it("emits a new key when a participant leaves, and unwraps the key it seals with", async () => {
+    const { stream, voice, keys } = await workerRoom();
+    stream.push({ type: "voice_participant_left", channel_id: "ch1", public_key: "gone" } as unknown as WsEvent);
+    expect((await voice.next())?.type).toBe("roster");
+    expect(keys.map((k) => k.keyId)).toEqual([1, 2]);
+    expect(voice.senderKey().keyId).toBe(2);
+    await voice.leave();
+  });
+
+  it("relays speaking edges, sealed packets and a lost channel", async () => {
+    const { stream, voice } = await workerRoom();
+    voice.setSpeaking(true);
+    voice.setSpeaking(true);
+    voice.setSpeaking(false);
+    expect(stream.sent.slice(2)).toEqual([
+      { type: "voice_speaking", channel_id: "ch1", speaking: true },
+      { type: "voice_speaking", channel_id: "ch1", speaking: false },
+    ]);
+    voice.sendSealed(Uint8Array.of(1, 2));
+    expect(FakePeer.last.channel.sent).toEqual([Uint8Array.of(1, 2)]);
+    voice.channelClosed();
+    const ev = await voice.next();
+    expect(ev?.type).toBe("error");
+    await voice.leave();
+  });
+
+  it("keeps the main-thread path working: sendOpus seals with the same key", async () => {
+    const { voice } = await joined();
+    const k = voice.senderKey();
+    await voice.sendOpus(Uint8Array.of(0x08, 1));
+    const sent = FakePeer.last.channel.sent[0]!;
+    expect(voicePacketOpen(k.key, k.salt, sent).opus).toEqual(Uint8Array.of(0x08, 1));
+    await voice.leave();
   });
 });

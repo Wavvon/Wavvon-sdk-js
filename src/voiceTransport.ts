@@ -22,24 +22,20 @@ export interface LinkHandlers {
 
 export interface PendingOffer {
   sdp: string;
-  /**
-   * The platform data channel, still connecting: the one moment a browser
-   * lets it be transferred to a Worker (an open channel is not transferable).
-   * Absent on a transport without one.
-   */
-  readonly channel?: unknown;
-  /**
-   * `detached`: the channel now belongs to someone else. Only the peer is
-   * negotiated and watched; the returned link sends nothing and does not wait
-   * for the channel to open.
-   */
-  accept(answerSdp: string, handlers: LinkHandlers, opts?: { detached?: boolean }): Promise<Link>;
+  accept(answerSdp: string, handlers: LinkHandlers): Promise<Link>;
   close(): void;
 }
 
 /** Builds the WebRTC offer for one audio session. Implement it to bring another WebRTC stack. */
 export interface VoiceTransport {
-  createOffer(): Promise<PendingOffer>;
+  /**
+   * `onChannel` is called synchronously with the platform data channel right
+   * after it is created: a browser lets it be transferred to a Worker only
+   * then, not after any await and not once it is open. If it returns true the
+   * channel is the caller's: the link neither sends on it nor listens to it
+   * nor waits for it to open. A transport without such a channel never calls it.
+   */
+  createOffer(opts?: { onChannel?: (channel: unknown) => boolean }): Promise<PendingOffer>;
 }
 
 /**

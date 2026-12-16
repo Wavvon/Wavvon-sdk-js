@@ -107,6 +107,18 @@ describe("browserTransport", () => {
     expect(FakePeer.last.closed).toBe(true);
   });
 
+  it("calls onChannel synchronously, before any await, and closes the peer even if the channel cannot close", async () => {
+    let seen: unknown;
+    const pending = fakeTransport().createOffer({ onChannel: (c) => ((seen = c), true) });
+    expect(seen).toBe(FakePeer.last.channel);
+    const offer = await pending;
+    FakePeer.last.channel.close = () => {
+      throw new Error("detached");
+    };
+    offer.close();
+    expect(FakePeer.last.closed).toBe(true);
+  });
+
   it("does not send before the channel is open", async () => {
     const offer = await fakeTransport().createOffer();
     const link = await offer.accept("a", { onMessage: () => {}, onClose: () => {} });
@@ -315,7 +327,7 @@ describe("Voice sendFrom worker", () => {
     return { stream, voice, keys };
   }
 
-  it("hands the channel over while it is connecting and leaves it alone afterwards", async () => {
+  it("hands the channel over as it is created and leaves it alone afterwards", async () => {
     const seen: string[] = [];
     const { voice } = await workerRoom((c) => (seen.push((c as FakeChannel).readyState), true));
     expect(seen).toEqual(["connecting"]);

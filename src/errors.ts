@@ -113,3 +113,25 @@ export class VoiceError extends WavvonError {
     super(message);
   }
 }
+
+export type DmErrorKind =
+  | "not_signed_by_sender"
+  | "own_message"
+  | "malformed"
+  | "decryption_failed"
+  | "no_session"
+  | "too_many_skipped"
+  | "not_direct"
+  | "no_peer"
+  | "peer_changed";
+
+/** Why one DM could not be read or sent. Per message: a program keeps going. */
+export class DmError extends WavvonError {
+  override name = "DmError";
+  constructor(
+    readonly kind: DmErrorKind,
+    message?: string,
+  ) {
+    super(message ?? kind.replaceAll("_", " "));
+  }
+}

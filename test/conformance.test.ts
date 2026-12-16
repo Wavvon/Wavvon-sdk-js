@@ -5,7 +5,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { ed25519 } from "@noble/curves/ed25519.js";
+import { gcm } from "@noble/ciphers/aes.js";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { describe, expect, it } from "vitest";
@@ -14,6 +15,19 @@ import {
   authChallengeSigningBytes,
   dhKeySigningBytes,
   verifyDhKeyRecord,
+  deriveNonce,
+  dmEnvelopeSigningBytes,
+  dmKeyV1,
+  drEnvelopeSigningBytes,
+  drInitiator,
+  drOpen,
+  drResponder,
+  federatedPlaintextDmSigningBytes,
+  federatedPlaintextDmV2SigningBytes,
+  kdfCk,
+  kdfRk,
+  openDmV1,
+  verifyDmEnvelope,
   voiceKeyUnwrap,
   voiceKeyWrap,
   voicePacketOpen,
@@ -184,5 +198,103 @@ describe.runIf(present)("full-client conformance (wire-vectors.json)", () => {
     const bytes = subkeyCertSigningBytes(v.inputs);
     expect(bytesToHex(bytes)).toBe(v.signing_bytes);
     expect(bytesToHex(identityFromSeed(v.inputs.signer_seed).sign(bytes))).toBe(v.signature);
+  });
+
+  const vector = (name: string) => {
+    const file = JSON.parse(readFileSync(path, "utf8")) as VectorFile;
+    return resolveRefs(file.vectors[name]!, file.fixtures) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  };
+  const sign = (seed: string, bytes: Uint8Array) => bytesToHex(identityFromSeed(seed).sign(bytes));
+
+  it("dm_envelope: signing bytes and signature", () => {
+    const v = vector("dm_envelope");
+    const i = v.inputs;
+    const bytes = dmEnvelopeSigningBytes(i.conversation_id, i.ciphertext, i.nonce, i.sender_dh_pubkey);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    expect(sign(i.signer_seed, bytes)).toBe(v.signature);
+  });
+
+  it("dr_envelope: signing bytes and signature, and verification", () => {
+    const v = vector("dr_envelope");
+    const i = v.inputs;
+    const bytes = drEnvelopeSigningBytes(i.conversation_id, i.message_index, i.prev_count, i.ciphertext, i.dh_pubkey);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    expect(sign(i.signer_seed, bytes)).toBe(v.signature);
+    const env = {
+      sender_pubkey: identityFromSeed(i.signer_seed).publicKey,
+      conv_id: i.conversation_id,
+      ciphertext_hex: i.ciphertext,
+      nonce_hex: "",
+      dh_pubkey_hex: i.dh_pubkey,
+      signature_hex: v.signature,
+      v: 2,
+      message_index: i.message_index,
+      prev_count: i.prev_count,
+    };
+    expect(verifyDmEnvelope(i.conversation_id, env, env.sender_pubkey)).toBe(true);
+    expect(verifyDmEnvelope(i.conversation_id, { ...env, message_index: 8 }, env.sender_pubkey)).toBe(false);
+    expect(verifyDmEnvelope("other", env, env.sender_pubkey)).toBe(false);
+  });
+
+  it("federated_plaintext_dm and v2: signing bytes and signature", () => {
+    const v1 = vector("federated_plaintext_dm");
+    const b1 = federatedPlaintextDmSigningBytes(v1.inputs.conversation_id, v1.inputs.kind, v1.inputs.content);
+    expect(bytesToHex(b1)).toBe(v1.signing_bytes);
+    expect(sign(v1.inputs.signer_seed, b1)).toBe(v1.signature);
+    const v2 = vector("federated_plaintext_dm_v2");
+    const i = v2.inputs;
+    const b2 = federatedPlaintextDmV2SigningBytes(i.conversation_id, i.kind, i.content, i.message_id, i.created_at, i.members);
+    expect(bytesToHex(b2)).toBe(v2.signing_bytes);
+    expect(sign(i.signer_seed, b2)).toBe(v2.signature);
+  });
+
+  it("dm_key_v1: key, ciphertext and receive", () => {
+    const v = vector("dm_key_v1");
+    const alice = identityFromSeed(v.inputs.alice_seed);
+    const bob = identityFromSeed(v.inputs.bob_seed);
+    const shared = bob.dh!(hexToBytes(alice.dhPublicKey!));
+    expect(bytesToHex(dmKeyV1(shared, v.inputs.conversation_id))).toBe(v.key);
+    expect(bytesToHex(gcm(hexToBytes(v.key), hexToBytes(v.inputs.nonce)).encrypt(utf8(v.inputs.plaintext)))).toBe(v.ciphertext);
+    const opened = openDmV1(shared, v.inputs.conversation_id, v.inputs.nonce, v.ciphertext);
+    expect(new TextDecoder().decode(opened)).toBe(v.inputs.plaintext);
+  });
+
+  describe("dr_session", () => {
+    const v = vector("dr_session");
+    const i = v.inputs;
+    const alice = identityFromSeed(i.alice_seed);
+    const bob = identityFromSeed(i.bob_seed);
+    const aliceEph = hexToBytes(i.alice_eph_secret);
+    const bobEph = hexToBytes(i.bob_eph_secret);
+    const key = (priv: Uint8Array) => ({ priv, pub: x25519.getPublicKey(priv) });
+
+    it("the initiator derives the vector's keys", () => {
+      const s = drInitiator(alice.dh!, hexToBytes(bob.dhPublicKey!), i.conversation_id, key(aliceEph));
+      expect(s.rk).toBe(v.alice_rk);
+      expect(s.cks).toBe(v.alice_cks);
+      expect(s.dhsPub).toBe(v.alice_eph_pub);
+      const [mk, next] = kdfCk(hexToBytes(s.cks!));
+      expect(bytesToHex(mk)).toBe(v.message_key);
+      expect(bytesToHex(deriveNonce(mk))).toBe(v.nonce);
+      expect(bytesToHex(next)).toBe(v.next_cks);
+      expect(bytesToHex(gcm(mk, deriveNonce(mk)).encrypt(utf8(i.plaintext)))).toBe(v.ciphertext);
+    });
+
+    it("the responder opens message 0, then its reply is opened by the initiator", () => {
+      const sBob = drResponder(bob.dh!, hexToBytes(alice.dhPublicKey!), i.conversation_id, v.alice_eph_pub, key(bobEph));
+      expect(sBob.rk).toBe(v.bob_rk);
+      expect(sBob.ckr).toBe(v.bob_ckr);
+      expect(sBob.cks).toBe(v.bob_cks);
+      const r = drOpen(sBob, v.alice_eph_pub, 0, 0, hexToBytes(v.ciphertext));
+      expect(new TextDecoder().decode(r.plaintext)).toBe(i.plaintext);
+      expect(r.session.ckr).toBe(v.next_cks);
+
+      const sAlice = drInitiator(alice.dh!, hexToBytes(bob.dhPublicKey!), i.conversation_id, key(aliceEph));
+      const reply = drOpen(sAlice, v.bob_eph_pub, 0, 0, hexToBytes(v.reply_ciphertext));
+      expect(new TextDecoder().decode(reply.plaintext)).toBe(i.reply_plaintext);
+      const [stepRk, stepCkr] = kdfRk(hexToBytes(v.alice_rk), x25519.getSharedSecret(aliceEph, hexToBytes(v.bob_eph_pub)));
+      expect(bytesToHex(stepRk)).toBe(v.reply_step_rk);
+      expect(bytesToHex(stepCkr)).toBe(v.reply_step_ckr);
+    });
   });
 });

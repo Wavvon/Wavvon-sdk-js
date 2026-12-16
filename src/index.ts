@@ -315,6 +315,9 @@ export {
 } from "./voice.js";
 export { VoiceSealer, opusDurationUs, voicePacketSeal, type SenderKey, type Slot } from "./voiceSealer.js";
 export { MAX_PACKET as MAX_VOICE_PACKET, type Link, type LinkHandlers, type PendingOffer, type VoiceTransport, type VoiceTransportOption } from "./voiceTransport.js";
+export { CameraMesh, type CameraMeshOptions } from "./cameraMesh.js";
+export { StreamRtc, type ShareOptions, type SharedStream, type StreamRole, type StreamRtcOptions } from "./streamRtc.js";
+export type { PeerCtor, Signal, SignalSend } from "./rtcSignal.js";
 export { browserTransport } from "./voiceTransportBrowser.js";
 export { weriftTransport } from "./voiceTransportWerift.js";
 export { resolveTransport } from "./voiceTransportSelect.js";

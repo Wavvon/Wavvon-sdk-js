@@ -3,21 +3,8 @@
 // no retransmission) are the same as the Node transport's.
 
 import { VoiceError } from "./errors.js";
+import { iceGatheringComplete, type PeerCtor } from "./rtcSignal.js";
 import { OPEN_TIMEOUT_MS, type PendingOffer, type VoiceTransport } from "./voiceTransport.js";
-
-type PeerCtor = new (config?: RTCConfiguration) => RTCPeerConnection;
-
-function iceGatheringComplete(pc: RTCPeerConnection): Promise<void> {
-  if (pc.iceGatheringState === "complete") return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      if (pc.iceGatheringState !== "complete") return;
-      pc.removeEventListener("icegatheringstatechange", done);
-      resolve();
-    };
-    pc.addEventListener("icegatheringstatechange", done);
-  });
-}
 
 /** `ctor` defaults to `globalThis.RTCPeerConnection`; pass one to bring a polyfill or a fake. */
 export function browserTransport(ctor?: PeerCtor): VoiceTransport {
@@ -50,7 +37,6 @@ export function browserTransport(ctor?: PeerCtor): VoiceTransport {
       };
       try {
         await pc.setLocalDescription(await pc.createOffer());
-        // The hub takes no trickled candidates: the offer must carry them all.
         await iceGatheringComplete(pc);
       } catch (e) {
         close();

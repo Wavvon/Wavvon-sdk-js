@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+import {
+  PairingError,
+  approvePairing,
+  attestRotationRequest,
+  awaitPairingClaim,
+  awaitPairingComplete,
+  claimPairing,
+  createPairingOffer,
+  derivePrefsBlobKey,
+  ensureSelfDeviceCert,
+  generateSubkeySeed,
+  identityFromSeed,
+  listDeviceCerts,
+  masterPublicKey,
+  masterSeedFromEntropy,
+  openRotationRequest,
+  parsePairingCode,
+  revokeDevice,
+  verifyRevocation,
+  verifySubkeyCert,
+  vouchHubKey,
+  type PairingStatus,
+  type SubkeyCert,
+} from "../src/index.js";
+
+const noWait = { sleep: async () => {}, intervalMs: 0 };
+const HUB = "https://hub.example";
+
+function fakeHub() {
+  const state = {
+    offer: undefined as { pairing_token: string; expires_at: number } | undefined,
+    claim: undefined as { subkey_pubkey: string; device_label: string } | undefined,
+    complete: undefined as { cert: SubkeyCert; wrapped_blob_key_hex: string; wrapped_dh_seed_hex?: string } | undefined,
+    certs: [] as SubkeyCert[],
+    revocations: [] as unknown[],
+    posted: [] as { path: string; body: unknown }[],
+  };
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (init?.method === "POST") state.posted.push({ path, body });
+    if (path === "/identity/pairing/offer") {
+      state.offer = body;
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/identity/pairing/claim") {
+      state.claim = body;
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/identity/pairing/complete") {
+      state.complete = body;
+      return new Response(null, { status: 204 });
+    }
+    if (path.startsWith("/identity/pairing/status/")) {
+      const s: PairingStatus = state.complete
+        ? { state: "complete", ...state.complete }
+        : state.claim
+          ? { state: "claimed", subkey_pubkey: state.claim.subkey_pubkey, device_label: state.claim.device_label }
+          : { state: "pending" };
+      return Response.json(s);
+    }
+    if (path.endsWith("/devices")) {
+      if (init?.method === "POST") state.certs.push(body);
+      return init?.method === "POST" ? new Response(null, { status: 204 }) : Response.json(state.certs);
+    }
+    if (path.endsWith("/revocations")) {
+      state.revocations.push(body);
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/info") return Response.json({ public_key: "hubkey" });
+    if (path === "/recovery/rotate-key") return Response.json({ id: "r1" });
+    if (path === "/recovery/rotation-request/r1/attest") return new Response(null, { status: 204 });
+    if (path === "/recovery/rotation-request/r1") {
+      return Response.json({ id: "r1", hub_pubkey: "hubkey", old_pubkey: "old", new_pubkey: "new", nonce: "n1", status: "pending", attestation_count: 0, threshold: 1 });
+    }
+    return new Response("Not Found", { status: 404 });
+  }) as typeof fetch;
+  return { state, fetchImpl };
+}
+
+describe("pairing, both sides", () => {
+  it("hands a new device the master's cert and the canonical DH scalar", async () => {
+    const { state, fetchImpl } = fakeHub();
+    const entropy = "11".repeat(32);
+    const blobKey = derivePrefsBlobKey(masterSeedFromEntropy(entropy));
+
+    const host = await createPairingOffer(HUB, entropy, { fetch: fetchImpl });
+    const offer = parsePairingCode(host.code);
+    expect(offer.master_pubkey).toBe(masterPublicKey(entropy));
+
+    const claimed = await claimPairing(offer, "phone", { fetch: fetchImpl });
+    const seen = await awaitPairingClaim(host, { ...noWait, fetch: fetchImpl });
+    expect(seen.fingerprint).toBe(claimed.fingerprint);
+    expect(seen.deviceLabel).toBe("phone");
+
+    await approvePairing(host, entropy, seen, { fetch: fetchImpl, blobKey });
+    const paired = await awaitPairingComplete(claimed, { ...noWait, fetch: fetchImpl });
+
+    expect(verifySubkeyCert(paired.cert)).toBe(true);
+    expect(paired.cert.master_pubkey).toBe(masterPublicKey(entropy));
+    expect(paired.cert.subkey_pubkey).toBe(claimed.subkeyPubkey);
+    expect(paired.blobKey).toEqual(blobKey);
+    const id = paired.identity();
+    expect(id.subkeyCert).toBe(paired.cert);
+    expect(id.dhPublicKey).toBe(identityFromSeed(entropy).dhPublicKey);
+    expect(state.posted.map((p) => p.path)).toEqual([
+      "/identity/pairing/offer",
+      "/identity/pairing/claim",
+      "/identity/pairing/complete",
+    ]);
+  });
+
+  it("refuses a cert for another master, and a forged code", async () => {
+    const { fetchImpl } = fakeHub();
+    const host = await createPairingOffer(HUB, "11".repeat(32), { fetch: fetchImpl });
+    const claimed = await claimPairing(parsePairingCode(host.code), "phone", { fetch: fetchImpl });
+    const seen = await awaitPairingClaim(host, { ...noWait, fetch: fetchImpl });
+    await approvePairing(host, "22".repeat(32), seen, { fetch: fetchImpl });
+    await expect(awaitPairingComplete(claimed, { ...noWait, fetch: fetchImpl })).rejects.toMatchObject({ kind: "wrong_identity" });
+
+    const forged = JSON.parse(host.code);
+    forged.home_hubs = ["https://evil.example"];
+    expect(() => parsePairingCode(JSON.stringify(forged))).toThrow(PairingError);
+    expect(() => parsePairingCode("nope")).toThrow(PairingError);
+  });
+
+  it("refuses an expired code and reports an unreachable hub", async () => {
+    const { fetchImpl } = fakeHub();
+    const host = await createPairingOffer(HUB, "11".repeat(32), { fetch: fetchImpl, now: 1000 });
+    expect(() => parsePairingCode(host.code)).toThrowError(expect.objectContaining({ kind: "expired" }));
+    const offer = parsePairingCode(host.code, 0);
+    const down = (async () => new Response("no", { status: 404 })) as typeof fetch;
+    await expect(claimPairing(offer, "x", { fetch: down })).rejects.toMatchObject({ kind: "unreachable" });
+  });
+
+  it("keeps polling through a hub that is busy, and times out", async () => {
+    let n = 0;
+    const flaky = (async () => (++n < 3 ? new Response("busy", { status: 503 }) : Response.json({ state: "pending" }))) as typeof fetch;
+    const host = { hubUrl: HUB, code: "", offer: { pairing_token: "t" } as never };
+    await expect(
+      awaitPairingClaim(host, { ...noWait, fetch: flaky, retry: { maxAttempts: 1 }, timeoutMs: 0 }),
+    ).rejects.toMatchObject({ kind: "timeout" });
+    expect(n).toBeGreaterThan(0);
+  });
+
+  it("generates a 32-byte subkey seed", () => {
+    expect(generateSubkeySeed()).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe("device certs", () => {
+  it("issues the self cert once, persisting before registering", async () => {
+    const { state, fetchImpl } = fakeHub();
+    const order: string[] = [];
+    const entropy = "33".repeat(32);
+    const cert = await ensureSelfDeviceCert(HUB, entropy, {
+      fetch: fetchImpl,
+      deviceLabel: " laptop ",
+      persist: () => order.push(state.certs.length === 0 ? "persist-first" : "late"),
+    });
+    expect(order).toEqual(["persist-first"]);
+    expect(cert.device_label).toBe("laptop");
+    expect(cert.subkey_pubkey).toBe(identityFromSeed(entropy).publicKey);
+    expect(cert.fallback_hubs).toEqual([HUB]);
+    expect(verifySubkeyCert(cert)).toBe(true);
+    expect(await listDeviceCerts(HUB, cert.master_pubkey, { fetch: fetchImpl })).toEqual([cert]);
+
+    expect(await ensureSelfDeviceCert(HUB, entropy, { fetch: fetchImpl, existing: cert })).toBe(cert);
+    expect(state.certs).toHaveLength(1);
+  });
+
+  it("signs and posts a revocation", async () => {
+    const { state, fetchImpl } = fakeHub();
+    const entry = await revokeDevice(HUB, "33".repeat(32), "ab".repeat(32), { fetch: fetchImpl, now: 5 });
+    expect(verifyRevocation(entry)).toBe(true);
+    expect(state.revocations).toEqual([entry]);
+  });
+});
+
+describe("recovery requests", () => {
+  it("opens a request as the new key and returns the bundle", async () => {
+    const { state, fetchImpl } = fakeHub();
+    const bundle = await openRotationRequest(HUB, "44".repeat(32), "old", "lost it", { fetch: fetchImpl });
+    expect(bundle.nonce).toBe("n1");
+    const sent = state.posted.find((p) => p.path === "/recovery/rotate-key")!.body as Record<string, string>;
+    expect(sent.new_pubkey).toBe(identityFromSeed("44".repeat(32)).publicKey);
+    expect(sent.new_key_signature).toMatch(/^[0-9a-f]{128}$/);
+  });
+
+  it("vouches only with the hub's own key", async () => {
+    const { state, fetchImpl } = fakeHub();
+    const bundle = await openRotationRequest(HUB, "44".repeat(32), "old", undefined, { fetch: fetchImpl });
+    await attestRotationRequest(HUB, "55".repeat(32), "hubkey", bundle, { fetch: fetchImpl });
+    const sent = state.posted.find((p) => p.path.endsWith("/attest"))!.body as Record<string, string>;
+    expect(sent.attester).toBe(identityFromSeed("55".repeat(32)).publicKey);
+    await expect(attestRotationRequest(HUB, "55".repeat(32), "otherhub", bundle, { fetch: fetchImpl })).rejects.toThrow(/different hub/);
+    expect(() => vouchHubKey(undefined, "x")).toThrow(/not connected/);
+  });
+});

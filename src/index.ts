@@ -14,6 +14,119 @@ export {
   type SubkeyCert,
 } from "./auth.js";
 export {
+  BACKUP_FILE_EXTENSION,
+  BACKUP_KDF_PARAMS,
+  decryptBackup,
+  encryptBackup,
+  isBackupEnvelope,
+  suggestBackupFilename,
+  type BackupAccount,
+  type BackupEnvelope,
+  type SaltNonce,
+} from "./backup.js";
+export {
+  ARCHIVE_ENVELOPE_VERSION,
+  ARCHIVE_FILE_EXTENSION,
+  ARCHIVE_FORMAT,
+  decryptArchive,
+  encryptArchive,
+  suggestArchiveFilename,
+  type ArchiveEnvelope,
+} from "./archive.js";
+export { seedToPhrase, phraseToSeed, validatePhrase } from "./phrase.js";
+export { deviceFingerprint } from "./fingerprint.js";
+export {
+  HANDOVER_VERSION,
+  handoverDone,
+  handoverOffer,
+  handoverReady,
+  isHandoverDone,
+  isHandoverOffer,
+  isHandoverReady,
+  isSafeHubUrl,
+  type HandoverDone,
+  type HandoverOffer,
+  type HandoverReady,
+} from "./handover.js";
+export {
+  derivePrefsBlobKey,
+  dhPublicKeyOf,
+  dhScalarFromSeed,
+  masterIdentity,
+  masterPublicKey,
+  masterSeedFromEntropy,
+} from "./master.js";
+export { unwrapBlobKey, unwrapDhScalar, wrapBlobKey, wrapBlobKeyWith } from "./ecies.js";
+export {
+  buildPairingClaim,
+  buildPairingOffer,
+  buildRevocation,
+  buildSubkeyCert,
+  pairingClaimSigningBytes,
+  pairingOfferSigningBytes,
+  recoveryAttestationSigningBytes,
+  recoveryRequestSigningBytes,
+  revocationSigningBytes,
+  signRecoveryAttestation,
+  signRecoveryRequest,
+  verifyPairingClaim,
+  verifyPairingOffer,
+  verifyRevocation,
+  type BuildSubkeyCertOptions,
+  type PairingClaim,
+  type PairingComplete,
+  type PairingOffer,
+  type PairingStatus,
+  type RevocationEntry,
+} from "./identityWire.js";
+export type { HubCallOptions, HubTarget } from "./hubHttp.js";
+export {
+  ensureSelfDeviceCert,
+  listDeviceCerts,
+  listDeviceRevocations,
+  postDeviceRevocation,
+  registerDeviceCert,
+  revokeDevice,
+  type EnsureSelfDeviceCertOptions,
+} from "./devices.js";
+export {
+  PairingError,
+  approvePairing,
+  awaitPairingClaim,
+  awaitPairingComplete,
+  claimPairing,
+  createPairingOffer,
+  generatePairingToken,
+  generateSubkeySeed,
+  getPairingStatus,
+  parsePairingCode,
+  postPairingClaim,
+  postPairingComplete,
+  postPairingOffer,
+  type ApprovePairingOptions,
+  type ClaimedPairing,
+  type CreatePairingOfferOptions,
+  type PairedDevice,
+  type PairingClaimInfo,
+  type PairingErrorKind,
+  type PairingHost,
+  type PairingPollOptions,
+} from "./pairing.js";
+export {
+  attestRotationRequest,
+  getRecoveryContacts,
+  getRotationRequestBundle,
+  listRecoveryRequestsToAttest,
+  openRotationRequest,
+  removeRecoveryContact,
+  setRecoveryContacts,
+  vouchHubKey,
+  type RecoveryContact,
+  type RecoveryRequestBundle,
+  type RecoveryRequestToAttest,
+  type RecoverySettings,
+} from "./recovery.js";
+export {
   WavvonClient,
   ok,
   type AppCommand,
@@ -62,6 +175,8 @@ export {
 } from "./dmCrypto.js";
 export {
   AuthSchemeError,
+  BackupError,
+  type BackupErrorKind,
   DhKeyChangedError,
   DhKeyUnsignedError,
   DmError,

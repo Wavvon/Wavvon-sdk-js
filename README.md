@@ -13,10 +13,10 @@ A program on Wavvon is a client like any other: an Ed25519 keypair, the same
 challenge-response login, the same permissions. There is no bot account. What
 makes a program an *app* is a role carrying `apps.register`. The design this
 package implements is
-[sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md) (tier 1).
+[sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md) (tier 1, plus identity: devices, pairing, recovery, backup).
 
 - TypeScript, ESM, strict types. Node 20 or later, and browsers.
-- Depends on `@noble/curves`, `@noble/hashes`, `@noble/ciphers` and `openapi-fetch`.
+- Depends on `@noble/curves`, `@noble/hashes`, `@noble/ciphers`, `@scure/bip39` and `openapi-fetch`.
   Voice also needs `werift` (an optional peer dependency, Node 22+).
 - Apache-2.0, so a closed-source program can use it.
 

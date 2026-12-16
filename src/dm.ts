@@ -451,7 +451,11 @@ export class Dms {
     }
     const env = row.encrypted_envelope as DmEnvelope | null | undefined;
     if (!env) throw new DmError("malformed", "the hub sent an encrypted message without its envelope");
-    if (!verifyDmEnvelope(conv, env, row.sender)) throw new DmError("not_signed_by_sender");
+    const masterKey = `master/${row.sender}`;
+    const pinnedMaster = await this.store.get(masterKey);
+    if (!verifyDmEnvelope(conv, env, row.sender, pinnedMaster)) throw new DmError("not_signed_by_sender");
+    const certMaster = env.signer_cert?.master_pubkey;
+    if (certMaster && certMaster !== row.sender && pinnedMaster === undefined) await this.store.set(masterKey, certMaster);
     const plain = await this.locked(async () => {
       const bytes = env.v === 2 ? await this.openDr(conv, env, row.sender) : this.openV1(conv, env);
       return decodeDmPlaintext(bytes);

@@ -22,6 +22,7 @@ import {
   vouchHubKey,
   type PairingStatus,
   type SubkeyCert,
+  WavvonClient,
 } from "../src/index.js";
 
 const noWait = { sleep: async () => {}, intervalMs: 0 };
@@ -33,13 +34,22 @@ function fakeHub() {
     claim: undefined as { subkey_pubkey: string; device_label: string } | undefined,
     complete: undefined as { cert: SubkeyCert; wrapped_blob_key_hex: string; wrapped_dh_seed_hex?: string } | undefined,
     certs: [] as SubkeyCert[],
+    sessionKey: "",
     revocations: [] as unknown[],
     posted: [] as { path: string; body: unknown }[],
   };
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = new URL(String(input));
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    const url = new URL(req.url);
     const path = url.pathname;
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const raw = input instanceof Request ? await req.clone().text() : init?.body;
+    const body = raw ? JSON.parse(String(raw)) : undefined;
+    init = { method: req.method };
+    if (path === "/auth/challenge") return Response.json({ challenge: "00".repeat(32), scheme: "tagged-v1" });
+    if (path === "/auth/verify") {
+      state.sessionKey = body.public_key;
+      return Response.json({ token: "tok", scope: "member", canonical_pubkey: body.public_key });
+    }
     if (init?.method === "POST") state.posted.push({ path, body });
     if (path === "/identity/pairing/offer") {
       state.offer = body;
@@ -62,7 +72,11 @@ function fakeHub() {
       return Response.json(s);
     }
     if (path.endsWith("/devices")) {
-      if (init?.method === "POST") state.certs.push(body);
+      if (init?.method === "POST") {
+        if (req.headers.get("authorization") !== "Bearer tok") return new Response("Missing Authorization header", { status: 401 });
+        if (body.subkey_pubkey !== state.sessionKey) return new Response("Can only register a device cert for your own key", { status: 403 });
+        state.certs.push(body);
+      }
       return init?.method === "POST" ? new Response(null, { status: 204 }) : Response.json(state.certs);
     }
     if (path.endsWith("/revocations")) {
@@ -155,8 +169,8 @@ describe("device certs", () => {
     const { state, fetchImpl } = fakeHub();
     const order: string[] = [];
     const entropy = "33".repeat(32);
-    const cert = await ensureSelfDeviceCert(HUB, entropy, {
-      fetch: fetchImpl,
+    const client = new WavvonClient({ hubUrl: HUB, seed: entropy, fetch: fetchImpl });
+    const cert = await ensureSelfDeviceCert(client, entropy, {
       deviceLabel: " laptop ",
       persist: () => order.push(state.certs.length === 0 ? "persist-first" : "late"),
     });
@@ -167,7 +181,16 @@ describe("device certs", () => {
     expect(verifySubkeyCert(cert)).toBe(true);
     expect(await listDeviceCerts(HUB, cert.master_pubkey, { fetch: fetchImpl })).toEqual([cert]);
 
-    expect(await ensureSelfDeviceCert(HUB, entropy, { fetch: fetchImpl, existing: cert })).toBe(cert);
+    expect(await ensureSelfDeviceCert(client, entropy, { existing: cert })).toBe(cert);
+    expect(state.certs).toHaveLength(1);
+  });
+
+  it("registers the cert with the client's session, and the hub refuses another key's cert", async () => {
+    const { state, fetchImpl } = fakeHub();
+    const other = new WavvonClient({ hubUrl: HUB, seed: "44".repeat(32), fetch: fetchImpl });
+    await expect(ensureSelfDeviceCert(other, "55".repeat(32))).rejects.toMatchObject({ status: 403 });
+    expect(state.certs).toHaveLength(0);
+    await expect(ensureSelfDeviceCert(other, "44".repeat(32))).resolves.toBeDefined();
     expect(state.certs).toHaveLength(1);
   });
 

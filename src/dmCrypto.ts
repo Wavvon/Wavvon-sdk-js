@@ -350,9 +350,16 @@ export function verifySubkeyCert(cert: SubkeyCert): boolean {
 /**
  * Whether `sender` (the member the hub names) signed this envelope for
  * conversation `convId`: directly, or through a device whose SubkeyCert
- * `sender` issued. The hub verified too; a program does not rely on that.
+ * chains to a master. The envelope must be signed by the cert's subkey and the
+ * cert by its master. That master is the sender's key only for an account that
+ * began on a paired device; an account that began on one device has a canonical
+ * key that is not its master, and the hub binds the cert to the session's
+ * master, not to the sender. A reader cannot tell the two apart from the
+ * envelope, so `pinnedMaster` (the master it first saw for this sender), when
+ * given, must match a cert master that differs from the sender.
+ * The hub verified too; a program does not rely on that.
  */
-export function verifyDmEnvelope(convId: string, env: DmEnvelope, sender: string): boolean {
+export function verifyDmEnvelope(convId: string, env: DmEnvelope, sender: string, pinnedMaster?: string): boolean {
   try {
     if (env.sender_pubkey !== sender || env.conv_id !== convId) return false;
     const signed =
@@ -361,7 +368,9 @@ export function verifyDmEnvelope(convId: string, env: DmEnvelope, sender: string
         : dmEnvelopeSigningBytes(convId, env.ciphertext_hex, env.nonce_hex, env.dh_pubkey_hex);
     let signer = sender;
     if (env.signer_cert) {
-      if (env.signer_cert.master_pubkey !== sender || !verifySubkeyCert(env.signer_cert)) return false;
+      const master = env.signer_cert.master_pubkey;
+      if (!verifySubkeyCert(env.signer_cert)) return false;
+      if (master !== sender && pinnedMaster !== undefined && master !== pinnedMaster) return false;
       signer = env.signer_cert.subkey_pubkey;
     }
     return ed25519.verify(hexToBytes(env.signature_hex), signed, hexToBytes(signer));

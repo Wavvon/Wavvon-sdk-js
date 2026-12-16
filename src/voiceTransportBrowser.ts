@@ -52,25 +52,29 @@ export function browserTransport(ctor?: PeerCtor): VoiceTransport {
       return {
         sdp,
         close,
-        async accept(answerSdp, handlers) {
+        channel: dc,
+        async accept(answerSdp, handlers, opts) {
+          const detached = opts?.detached === true;
           let closed = false;
           const ended = () => {
             if (closed) return;
             closed = true;
             handlers.onClose();
           };
-          dc.addEventListener("message", (ev) => {
-            const data = (ev as MessageEvent).data as unknown;
-            if (data instanceof ArrayBuffer) handlers.onMessage(new Uint8Array(data));
-            else if (ArrayBuffer.isView(data)) handlers.onMessage(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-          });
-          dc.addEventListener("close", ended);
+          if (!detached) {
+            dc.addEventListener("message", (ev) => {
+              const data = (ev as MessageEvent).data as unknown;
+              if (data instanceof ArrayBuffer) handlers.onMessage(new Uint8Array(data));
+              else if (ArrayBuffer.isView(data)) handlers.onMessage(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+            });
+            dc.addEventListener("close", ended);
+          }
           pc.addEventListener("connectionstatechange", () => {
             if (pc.connectionState === "failed" || pc.connectionState === "closed") ended();
           });
           try {
             await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
-            if (dc.readyState !== "open") {
+            if (!detached && dc.readyState !== "open") {
               await new Promise<void>((resolve, reject) => {
                 const timer = setTimeout(() => reject(new Error("timed out")), OPEN_TIMEOUT_MS);
                 dc.addEventListener(
@@ -97,9 +101,8 @@ export function browserTransport(ctor?: PeerCtor): VoiceTransport {
             throw new VoiceError("transport", `voice data channel did not open: ${String(e)}`);
           }
           return {
-            channel: dc,
             send(packet) {
-              if (dc.readyState === "open") dc.send(packet as Uint8Array<ArrayBuffer>);
+              if (!detached && dc.readyState === "open") dc.send(packet as Uint8Array<ArrayBuffer>);
             },
             close() {
               closed = true;

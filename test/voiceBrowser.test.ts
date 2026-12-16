@@ -14,6 +14,14 @@ import {
 } from "../src/index.js";
 
 class FakeChannel extends EventTarget {
+  listeners = 0;
+  get listenerCount() {
+    return this.listeners;
+  }
+  override addEventListener(...a: Parameters<EventTarget["addEventListener"]>) {
+    this.listeners++;
+    super.addEventListener(...a);
+  }
   binaryType = "blob";
   readyState = "connecting";
   sent: Uint8Array[] = [];
@@ -291,7 +299,7 @@ describe("joinAllianceVoice", () => {
 });
 
 describe("Voice sendFrom worker", () => {
-  async function workerRoom() {
+  async function workerRoom(onChannel?: (c: unknown) => boolean) {
     const stream = new FakeStream();
     const me = identityFromSeed("0a".repeat(32));
     const client = { identity: me, canonicalPubkey: me.publicKey, rest: {} } as unknown as WavvonClient;
@@ -299,6 +307,7 @@ describe("Voice sendFrom worker", () => {
       ownsStream: false,
       transport: fakeTransport(),
       sendFrom: "worker",
+      onChannel: onChannel as never,
     });
     const keys: { keyId: number }[] = [];
     voice.onSenderKey((k) => keys.push(k));
@@ -306,9 +315,29 @@ describe("Voice sendFrom worker", () => {
     return { stream, voice, keys };
   }
 
-  it("exposes the channel and the key, and does not send audio itself", async () => {
+  it("hands the channel over while it is connecting and leaves it alone afterwards", async () => {
+    const seen: string[] = [];
+    const { voice } = await workerRoom((c) => (seen.push((c as FakeChannel).readyState), true));
+    expect(seen).toEqual(["connecting"]);
+    expect(FakePeer.last.channel.readyState).toBe("connecting");
+    expect(FakePeer.last.channel.listenerCount).toBe(0);
+    voice.sendSealed(Uint8Array.of(1));
+    expect(FakePeer.last.channel.sent).toEqual([]);
+    await voice.leave();
+  });
+
+  it("keeps the channel when the app declines or throws", async () => {
+    for (const take of [() => false, () => { throw new Error("DataCloneError"); }]) {
+      const { voice } = await workerRoom(take);
+      expect(FakePeer.last.channel.readyState).toBe("open");
+      voice.sendSealed(Uint8Array.of(1));
+      expect(FakePeer.last.channel.sent).toEqual([Uint8Array.of(1)]);
+      await voice.leave();
+    }
+  });
+
+  it("exposes the key, and does not send audio itself", async () => {
     const { voice, keys } = await workerRoom();
-    expect(voice.dataChannel).toBe(FakePeer.last.channel);
     expect(keys.map((k) => k.keyId)).toEqual([1]);
     const k = voice.senderKey();
     expect([k.key.length, k.salt.length, k.keyId]).toEqual([32, 4, 1]);

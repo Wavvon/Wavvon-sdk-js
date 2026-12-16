@@ -75,7 +75,13 @@ describe("WavvonClient", () => {
       }
       return hub.fetchImpl(input, init);
     }) as typeof fetch;
-    const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fetchImpl, retry: fast });
+    // Node 20 has no global WebSocket, and a refused login must not get as far as opening one.
+    const NoSocket = class {
+      constructor() {
+        throw new Error("opened a socket");
+      }
+    } as never;
+    const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fetchImpl, retry: fast, WebSocket: NoSocket });
     await client.login();
     hub.revoke();
     banned = true;

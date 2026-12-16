@@ -38,8 +38,11 @@ GitHub Actions workflow files: explain choices in the commit message.
      the Request -> Response handler; `directory.ts` signed listings for a
      Wavvon directory (the same bytes the Wavvon clients build); `dh.ts` the
      DH key record, publish (under a caller-chosen key) and the pin store; `dm.ts`/`dmCrypto.ts` E2E DMs (sdk-dm.md); `voice.ts` the voice room
-     (sdk-voice.md: crypto, keys, pacing, events), `voiceTransport.ts` its
-     only WebRTC code (werift, an optional peer dependency loaded on join).
+     (sdk-voice.md: crypto, keys, pacing, events), `voiceTransport.ts` the transport
+     types, with `voiceTransportBrowser.ts` (native RTCPeerConnection) and
+     `voiceTransportWerift.ts` (Node, optional peer dependency loaded on join
+     through a variable specifier so no bundler pulls it; `test/voiceBundle.test.ts`
+     guards that), `voiceTransportSelect.ts`; `voiceOps.ts` the floor, pins and kick REST calls.
    - Tier 2 identity: `master.ts` master seed / DH scalar / prefs key, `identityWire.ts` cert, revocation, pairing and recovery bytes, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert REST, `recovery.ts` recovery REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages, `homeHub.ts` the home-hub designation, `prefsBlob.ts` the encrypted prefs blob and `PrefsBlobSync` (pull/push protocol, no app state). Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating). The one exception is `registerDeviceCert`/`ensureSelfDeviceCert`: the hub requires the session of the very key the cert names, so they take a logged-in `WavvonClient`, not a URL. Vectors: `test/identityVectors.test.ts`.
 3. **Conformance** - `test/conformance.test.ts` reads Wavvon-server
    `crates/identity/wire-vectors.json` (default path `../../server/...`, or

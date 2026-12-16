@@ -17,7 +17,7 @@ package implements is
 
 - TypeScript, ESM, strict types. Node 20 or later, and browsers.
 - Depends on `@noble/curves`, `@noble/hashes`, `@noble/ciphers`, `@scure/bip39` and `openapi-fetch`.
-  Voice also needs `werift` (an optional peer dependency, Node 22+).
+  Voice on Node also needs `werift` (an optional peer dependency, Node 22+); in a browser it uses the native `RTCPeerConnection` and needs nothing.
 - Apache-2.0, so a closed-source program can use it.
 
 ## Install
@@ -170,9 +170,7 @@ minimal `.wavvonclient`:
 
 ## Voice
 
-```sh
-npm install werift
-```
+On Node: `npm install werift`. A browser needs nothing; a bundler never sees `werift`.
 
 ```ts
 const voice = await client.joinVoice(channelId); // DH publish, join, WebRTC, key offer
@@ -183,6 +181,30 @@ for await (const ev of voice) {
 }
 await voice.leave();
 ```
+
+**Audio stays outside the SDK.** There is no capture, playback, Opus codec or
+mixing: the program hands in encoded 20 ms Opus packets (`sendOpus`) and gets
+encoded packets out (`audio` events). In a browser that is WebCodecs or a
+worker around libopus; on the desktop it is the native pipeline.
+
+Options of `joinVoice(channelId, opts)`:
+
+- `stream`: the program's main `EventStream`. Voice then rides it instead of opening
+  a socket of its own, and `leave()` leaves it open.
+- `transport`: `"auto"` (default: `RTCPeerConnection` when the global exists,
+  werift otherwise), `"browser"`, `"werift"`, or any `VoiceTransport`.
+- `publishAs`: the signer for the DH key record (a paired device seated under its master).
+
+Room operations on `Voice`: `startWhisper(targets)`, `stopWhisper()`,
+`setWhisperOptout(on)`, `setSelfState(muted, deafened)`, `raiseHand()`,
+`lowerHand(pubkey?)`, `raisedHands()`, `grantTalk(pubkey)`, `listPins()`,
+`pin(pubkey)`, `unpin(pubkey)`, `kick(pubkey)`, `requestMove(pubkey, channelId)`,
+`createZone`, `destroyZone`, `setPosition`. Their pushes arrive as the events
+`hands`, `pins`, `self_state`, `whisper`, `talk_granted`, `move_requested`.
+
+Alliance voice: `client.joinAllianceVoice(allianceId, channelId)` mints a grant on
+your hub, logs in at the owning hub as a voice-only visitor on a socket of its
+own, and returns a `Voice` for that room. Both hubs need `voice.alliance`.
 
 The SDK owns key distribution and rotation, pacing, the replay watermark and
 the position rate limit; mute, deafen, moves and a changed DH key are the

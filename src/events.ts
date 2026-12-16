@@ -586,7 +586,8 @@ export class EventStream {
     let url: string;
     try {
       url = await this.deps.url();
-    } catch {
+    } catch (e) {
+      if (this.membershipEnded(e)) return;
       return this.scheduleReconnect(false);
     }
     if (this.stopped) return;
@@ -624,6 +625,14 @@ export class EventStream {
     };
   }
 
+  /** Closes for good on a refused login: reconnecting would only knock on a closed door. */
+  private membershipEnded(e: unknown): boolean {
+    if (!(e instanceof HubError) || (e.status !== 401 && e.status !== 403)) return false;
+    this.endedBy = e;
+    this.close();
+    return true;
+  }
+
   private async scheduleReconnect(diedBeforeHello: boolean) {
     if (this.stopped) return;
     this.setState("reconnecting");
@@ -643,12 +652,7 @@ export class EventStream {
       try {
         await this.deps.reauthenticate();
       } catch (e) {
-        // Membership ended: reconnecting would only knock on a closed door.
-        if (e instanceof HubError && (e.status === 401 || e.status === 403)) {
-          this.endedBy = e;
-          this.close();
-          return;
-        }
+        if (this.membershipEnded(e)) return;
       }
     }
     void this.open();

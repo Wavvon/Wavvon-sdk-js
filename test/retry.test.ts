@@ -27,6 +27,15 @@ describe("retry", () => {
     expect(seen).toEqual([429, 503]);
   });
 
+  it("keeps what the hub said last when the budget runs out, and on a write", async () => {
+    const said = '{"error":"slowmode","retry_after_secs":42}';
+    const gone = await fetchWithRetry(async () => new Response(said, { status: 429 }), { maxAttempts: 2 }, noSleep).catch((e) => e);
+    expect(gone).toBeInstanceOf(HubUnavailableError);
+    expect([gone.lastStatus, gone.lastBody]).toEqual([429, said]);
+    const write = await fetchWithRetry(async () => new Response("full", { status: 503 }), {}, noSleep, { idempotent: false }).catch((e) => e);
+    expect([write.lastStatus, write.lastBody]).toEqual([503, "full"]);
+  });
+
   it("retries network errors", async () => {
     let n = 0;
     const res = await fetchWithRetry(

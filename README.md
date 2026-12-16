@@ -239,6 +239,7 @@ const cameras = new CameraMesh(events, channelId, {
   publicKey,                                         // the key the hub seats you under
   onStream: (key, stream) => {},
   onGone: (key) => {},
+  onRefused: (message) => {},                        // the camera is already off again
 });
 cameras.enable(await navigator.mediaDevices.getUserMedia({ video: true }));
 ```
@@ -247,7 +248,8 @@ cameras.enable(await navigator.mediaDevices.getUserMedia({ video: true }));
 `send` function instead and feeds the hub's messages to `handle`. Screen shares go
 through the hub; cameras are peer to peer, and find each other through Google's
 public STUN server unless you pass `iceServers`. A new socket holds none of the
-old one's shares and views: start them again after a reconnect.
+old one's shares and views: start them again after a reconnect. A camera comes back
+by itself once the room is joined again.
 
 ## Capabilities each feature needs
 

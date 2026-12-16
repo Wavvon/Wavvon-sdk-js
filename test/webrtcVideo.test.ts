@@ -118,6 +118,16 @@ describe("StreamRtc", () => {
     expect(sent.at(-1)!.type).toBe("screen_share_stop");
   });
 
+  it("says why the hub refused the announcement, not that the stream is unknown", async () => {
+    const rtc = new StreamRtc(send, { peer });
+    const share = rtc.share("c1", media("video"));
+    await tick();
+    expect(rtc.handle({ type: "error", context: "screen_share_start", message: "You cannot share into this channel." })).toBe(true);
+    rtc.handle({ type: "stream_rtc_error", stream_id: share.streamId, message: "No active stream with that ID." });
+    await expect(share.ready).rejects.toThrow("You cannot share into this channel.");
+    expect(rtc.handle({ type: "error", context: "screen_share_start", message: "x" })).toBe(false);
+  });
+
   it("watches a stream over an EventStream, and stops listening when disposed", async () => {
     let listener: ((ev: unknown) => void) | undefined;
     const events = {
@@ -204,6 +214,39 @@ describe("CameraMesh", () => {
     m.enable(media("video"));
     await m.handle({ type: "video_offer_in", channel_id: "room", from_pubkey: "a", to_pubkey: "z", sdp: "x" });
     expect(FakePeer.all).toHaveLength(0);
+  });
+
+  it("turns its camera on again when the room is joined again", async () => {
+    const { m, seen } = mesh("a");
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["b"] });
+    const cam = media("video");
+    m.enable(cam);
+    await tick();
+    sent.length = 0;
+    await m.handle({ type: "voice_joined", channel_id: "room" });
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["b"] });
+    expect(seen).toEqual(["-b"]);
+    expect(sent.map((f) => f.type)).toEqual(["subscribe", "video_enable", "video_offer"]);
+    expect(cam.getTracks()[0]!.readyState).toBe("live");
+  });
+
+  it("stays off after a rejoin when it was off", async () => {
+    const { m } = mesh("a");
+    await m.handle({ type: "voice_joined", channel_id: "room" });
+    expect(sent).toEqual([]);
+  });
+
+  it("turns the camera off when the hub refuses it, and says why", async () => {
+    const refused = vi.fn();
+    const m = new CameraMesh(send, "room", { publicKey: "a", peer, onStream: () => {}, onGone: () => {}, onRefused: refused });
+    const cam = media("video");
+    m.enable(cam);
+    await m.handle({ type: "error", context: "voice_position_update", message: "no" });
+    expect(m.enabled).toBe(true);
+    await m.handle({ type: "error", context: "video_enable", message: "not here" });
+    expect(m.enabled).toBe(false);
+    expect(cam.getTracks()[0]!.readyState).toBe("ended");
+    expect(refused).toHaveBeenCalledWith("not here");
   });
 
   it("turning off stops the camera and keeps following the room", async () => {

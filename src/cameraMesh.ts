@@ -18,6 +18,8 @@ export interface CameraMeshOptions {
   onStream: (publicKey: string, stream: MediaStream) => void;
   /** Someone's camera went off, they left, or the connection failed. */
   onGone: (publicKey: string) => void;
+  /** The hub refused your camera. It is already off again, its tracks stopped. */
+  onRefused?: (message: string) => void;
   /** How two participants find a path to each other. Default: Google's public STUN server. */
   iceServers?: RTCIceServer[];
   /** Default `globalThis.RTCPeerConnection`. */
@@ -46,8 +48,7 @@ export class CameraMesh {
   enable(stream: MediaStream): void {
     if (this.disposed) return;
     this.local = stream;
-    this.send({ type: "subscribe", channel_id: this.channelId });
-    this.send({ type: "video_enable", channel_id: this.channelId });
+    this.announce();
     this.enqueue(() => this.offerToAll());
   }
 
@@ -73,16 +74,24 @@ export class CameraMesh {
   }
 
   /**
-   * Feeds a hub message; anything that is not a camera of this room is ignored.
-   * Only for a `send` function: an `EventStream` is listened to.
+   * Feeds a hub message; anything that does not concern this room's cameras is
+   * ignored. Only for a `send` function: an `EventStream` is listened to. Pass
+   * the `voice_joined` and `error` messages too: they carry a rejoin and a refusal.
    *
    * Messages are applied one at a time, in arrival order: an ICE candidate
    * handled while its offer was still being applied would find no remote
    * description and be lost.
    */
   handle(msg: Record<string, unknown>): Promise<void> {
-    if (typeof msg.type !== "string" || !msg.type.startsWith("video_") || msg.channel_id !== this.channelId) return Promise.resolve();
+    const refused = msg.type === "error" && msg.context === "video_enable";
+    const ours = typeof msg.type === "string" && (msg.type.startsWith("video_") || msg.type === "voice_joined") && msg.channel_id === this.channelId;
+    if (!refused && !ours) return Promise.resolve();
     return this.enqueue(() => this.apply(msg));
+  }
+
+  private announce(): void {
+    this.send({ type: "subscribe", channel_id: this.channelId });
+    this.send({ type: "video_enable", channel_id: this.channelId });
   }
 
   private enqueue(step: () => Promise<void>): Promise<void> {
@@ -96,6 +105,18 @@ export class CameraMesh {
     if (this.disposed) return;
     const me = this.options.publicKey;
     switch (msg.type) {
+      case "error":
+        if (!this.local) return;
+        this.disable();
+        this.options.onRefused?.(String(msg.message ?? "refused"));
+        return;
+      case "voice_joined":
+        // Joined again after the socket dropped: the hub turned our camera off
+        // with it, and lists the cameras that are on right after this.
+        for (const key of [...this.peers.keys()]) this.closePeer(key);
+        this.cameras.clear();
+        if (this.local) this.announce();
+        return;
       case "video_participants":
         this.cameras = new Set((msg.pubkeys as string[]).filter((key) => key !== me));
         return this.offerToAll();

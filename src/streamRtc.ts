@@ -60,6 +60,8 @@ function randomId(): string {
 export class StreamRtc {
   private readonly conns = new Map<string, RTCPeerConnection>();
   private readonly pending = new Map<string, Pending>();
+  /** Why the hub refused the last announcement. It names no stream, and the offer that follows fails for a reason that explains nothing. */
+  private startRefusal: Error | undefined;
 
   private readonly send: SignalSend;
   private readonly unsubscribe: () => void;
@@ -97,6 +99,7 @@ export class StreamRtc {
       onEnded?.();
     };
     const published = async () => {
+      this.startRefusal = undefined;
       try {
         this.send({ type: "subscribe", channel_id: channelId });
         this.send({
@@ -112,7 +115,7 @@ export class StreamRtc {
       } catch (e) {
         if (stopped) return;
         stop();
-        throw e;
+        throw this.startRefusal ?? e;
       }
       if (!onBitrate || stopped) return;
       let last = 0;
@@ -206,6 +209,10 @@ export class StreamRtc {
 
   /** Feeds a hub message; true when it was one of ours. Only for a `send` function: an `EventStream` is listened to. */
   handle(msg: Record<string, unknown>): boolean {
+    if (msg.type === "error" && msg.context === "screen_share_start") {
+      this.startRefusal = new Error(String(msg.message ?? "refused"));
+      return [...this.conns.keys()].some((k) => splitKey(k)[0] === "publish");
+    }
     const streamId = typeof msg.stream_id === "string" ? msg.stream_id : null;
     if (!streamId) return false;
     if (msg.type === "stream_publish_answer" || msg.type === "stream_view_answer") {

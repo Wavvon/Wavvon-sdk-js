@@ -99,6 +99,9 @@ export interface WavvonClientOptions {
   dhPins?: DhPinStore;
 }
 
+/** How long a refused login stands for the requests that come after it. */
+const REFUSAL_STANDS_MS = 60_000;
+
 /**
  * A program's connection to one hub: a session that renews itself, the
  * generated REST client (`rest`), capability checks, app registration and the
@@ -112,6 +115,8 @@ export class WavvonClient {
   private _session: Session | undefined;
   private _hubPublicKey: string | undefined;
   private loggingIn: Promise<Session> | undefined;
+  /** The hub's last definitive no to a fresh login, and when it was. */
+  private refusal: { at: number; error: HubError } | undefined;
   private infoCache: HubInfo | undefined;
   private capsCache: readonly string[] | undefined;
   private infoStale = false;
@@ -154,8 +159,13 @@ export class WavvonClient {
     return () => this.stateHandlers.delete(fn);
   }
 
-  /** The current session, logging in if there is none. */
+  /** The current session, logging in if there is none, even when the hub has just refused to. */
   async login(): Promise<Session> {
+    if (!this._session) this.refusal = undefined;
+    return this.currentSession();
+  }
+
+  private async currentSession(): Promise<Session> {
     return this._session ?? this.relogin(undefined);
   }
 
@@ -167,6 +177,9 @@ export class WavvonClient {
   private relogin(staleToken: string | undefined): Promise<Session> {
     // Someone else already replaced the token this caller saw fail.
     if (this._session && this._session.token !== staleToken) return Promise.resolve(this._session);
+    // A program that polls would otherwise log in on every call after a ban, and
+    // use up the hub's login limit for everyone behind its address.
+    if (this.refusal && Date.now() - this.refusal.at < REFUSAL_STANDS_MS) return Promise.reject(this.refusal.error);
     this.loggingIn ??= (async () => {
       this.setState("authenticating");
       try {
@@ -192,11 +205,13 @@ export class WavvonClient {
           });
         }
         this._session = session;
+        this.refusal = undefined;
         this.setState("ready");
         this.opts.onSession?.(session);
         return session;
       } catch (e) {
         this._session = undefined;
+        if (e instanceof HubError && (e.status === 401 || e.status === 403)) this.refusal = { at: Date.now(), error: e };
         this.setState("signed-out");
         throw e;
       } finally {
@@ -224,7 +239,7 @@ export class WavvonClient {
         req.headers.set("Authorization", `Bearer ${token}`);
         return doFetch(req);
       }, retry, {}, { idempotent });
-    const { token } = await this.login();
+    const { token } = await this.currentSession();
     const res = await send(token);
     if (res.status !== 401) return res;
     await res.body?.cancel().catch(() => {});
@@ -407,7 +422,7 @@ export class WavvonClient {
     return new EventStream(
       {
         url: async () => {
-          const { token } = await this.login();
+          const { token } = await this.currentSession();
           const base = `${this.hubUrl.replace(/^http/, "ws")}/ws`;
           // A single-use ticket keeps the session token out of URLs, and so
           // out of proxy logs. An older hub only takes the token, and a ticket

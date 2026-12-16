@@ -27,6 +27,9 @@ export interface RetryDeps {
   random?: () => number;
 }
 
+/** Methods a retry cannot turn into a second write (RFC 9110 §9.2.2). */
+export const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"]);
+
 /** 429 is "not now"; 5xx is the hub or a proxy in front of it failing. */
 export const isTransientStatus = (status: number): boolean => status === 429 || status >= 500;
 

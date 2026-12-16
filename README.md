@@ -68,6 +68,7 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 |---|---|
 | Login (challenge, sign, verify) that renews itself | `WavvonClient`, `authenticate`, `identityFromSeed` |
 | Every REST route, typed from `openapi.yaml` | `client.rest.GET/POST/PUT/PATCH/DELETE` |
+| The same routes with no session, for a hub not joined yet | `publicClient(hubUrl)`, `hubInfo(hubUrl)` |
 | Retry with backoff on 429, 5xx, timeouts | built into `client.rest`; `fetchWithRetry` |
 | Capability checks | `client.hasCapability`, `client.requireCapability` |
 | Keyset paging to the end of a list | `paginate` |

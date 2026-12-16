@@ -3,6 +3,8 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha512 } from "@noble/hashes/sha2.js";
 import { bytesToHex as bytesToHexForTest } from "../src/bytes.js";
 import {
+  buildSubkeyCert,
+  masterSeedFromEntropy,
   DhKeyChangedError,
   DmError,
   Dms,
@@ -12,6 +14,7 @@ import {
   dhKeySigningBytes,
   identityFromSeed,
   subkeyCertSigningBytes,
+  verifyDmEnvelope,
   type Identity,
 } from "../src/index.js";
 
@@ -30,7 +33,7 @@ interface Stored {
   encrypted_envelope: unknown;
 }
 
-function fakeHub(caps: string[] = []) {
+function fakeHub(caps: string[] = [], canonicalOf = new Map<string, string>()) {
   const dhKeys = new Map<string, unknown>();
   const messages: Stored[] = [];
   const tokens = new Map<string, string>();
@@ -46,7 +49,7 @@ function fakeHub(caps: string[] = []) {
     if (path === "/auth/challenge") return Response.json({ challenge: "00".repeat(32), scheme: "tagged-v1" });
     if (path === "/auth/verify") {
       const body = (await req.json()) as { public_key: string; subkey_cert?: { master_pubkey: string } };
-      const canonical = body.subkey_cert?.master_pubkey ?? body.public_key;
+      const canonical = canonicalOf.get(body.public_key) ?? body.subkey_cert?.master_pubkey ?? body.public_key;
       const token = `t${++n}`;
       tokens.set(token, canonical);
       return Response.json({ token, scope: "member", canonical_pubkey: canonical });
@@ -248,6 +251,58 @@ describe("Dms", () => {
       expect((env as { signer_cert?: unknown }).signer_cert).toBeDefined();
       expect((await bob.dms.messages("c1"))[0]!.content?.content).toBe("from the phone");
       expect(hub.dhKeys.has(master.publicKey)).toBe(true);
+    });
+
+    describe("whose canonical key is not the master", () => {
+      const entropy = "1a".repeat(32);
+      const account = identityFromSeed(entropy);
+      const sub = identityFromSeed("1b".repeat(32));
+      const mkCert = (e: string) =>
+        buildSubkeyCert({
+          masterSeed: masterSeedFromEntropy(e),
+          subkeyPubkey: sub.publicKey,
+          deviceLabel: "phone",
+          issuedAt: 1,
+          notAfter: null,
+        });
+
+      async function setup(certOf = mkCert(entropy)) {
+        const hub = fakeHub([], new Map([[sub.publicKey, account.publicKey]]));
+        const phone = party(hub, deviceIdentity({ seed: "1b".repeat(32), subkeyCert: certOf, dhScalar: scalarOf(entropy) }));
+        const bob = party(hub, B);
+        await bob.client.publishDhKey();
+        await phone.client.publishDhKey({ as: account });
+        await phone.dms.createConversation(B.publicKey);
+        await phone.dms.sendText("c1", "from the phone");
+        return { hub, bob };
+      }
+
+      it("reads a message whose cert master is not the sender, and pins that master", async () => {
+        const { hub, bob } = await setup();
+        const env = hub.messages[0]!.encrypted_envelope as { sender_pubkey: string; signer_cert: { master_pubkey: string } };
+        expect(env.sender_pubkey).toBe(account.publicKey);
+        expect(env.signer_cert.master_pubkey).not.toBe(account.publicKey);
+        expect((await bob.dms.messages("c1"))[0]!.content?.content).toBe("from the phone");
+        expect(bob.store.get(`master/${account.publicKey}`)).toBe(env.signer_cert.master_pubkey);
+      });
+
+      it("refuses a different master once one is pinned for that sender", async () => {
+        const { hub, bob } = await setup();
+        bob.store.set(`master/${account.publicKey}`, "ee".repeat(32));
+        expect((await bob.dms.messages("c1"))[0]!.error).toMatchObject({ kind: "not_signed_by_sender" });
+        void hub;
+      });
+
+      it("still requires the cert to be signed by its master and the envelope by its subkey", async () => {
+        const { hub, bob } = await setup();
+        const env = hub.messages[0]!.encrypted_envelope as { signer_cert: { signature: string }; signature_hex: string };
+        const goodCertSig = env.signer_cert.signature;
+        env.signer_cert.signature = "00".repeat(64);
+        expect((await bob.dms.messages("c1"))[0]!.error).toMatchObject({ kind: "not_signed_by_sender" });
+        env.signer_cert.signature = goodCertSig;
+        env.signature_hex = "00".repeat(64);
+        expect(verifyDmEnvelope("c1", env as never, account.publicKey)).toBe(false);
+      });
     });
   });
 });

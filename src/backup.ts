@@ -2,6 +2,7 @@ import { gcm } from "@noble/ciphers/aes.js";
 import { argon2idAsync } from "@noble/hashes/argon2.js";
 import { base64ToBytes, bytesToBase64, utf8 } from "./bytes.js";
 import { BackupError } from "./errors.js";
+import { kdfParamsAcceptable } from "./kdfBounds.js";
 
 // The cross-platform identity backup (settings-ia.md 4a): one account per
 // file, Argon2id then AES-256-GCM. The desktop's Rust side writes the same
@@ -73,9 +74,11 @@ export async function decryptBackup(fileText: string, passphrase: string): Promi
     throw new BackupError("unsupported_backup_format");
   }
   if (!isBackupEnvelope(parsed)) throw new BackupError("unsupported_backup_format");
+  const { m, t, p } = parsed.kdf_params;
+  if (!kdfParamsAcceptable(m, t, p)) throw new BackupError("unsupported_backup_format");
   let account: Partial<BackupAccount> | null;
   try {
-    const key = await argon2idAsync(passphrase, base64ToBytes(parsed.salt), { ...parsed.kdf_params, dkLen: 32 });
+    const key = await argon2idAsync(passphrase, base64ToBytes(parsed.salt), { m, t, p, dkLen: 32 });
     const plain = gcm(key, base64ToBytes(parsed.nonce)).decrypt(base64ToBytes(parsed.ciphertext));
     account = JSON.parse(new TextDecoder().decode(plain)) as Partial<BackupAccount> | null;
   } catch {

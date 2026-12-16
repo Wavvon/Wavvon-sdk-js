@@ -135,3 +135,13 @@ export class DmError extends WavvonError {
     super(message ?? kind.replaceAll("_", " "));
   }
 }
+
+export type BackupErrorKind = "unsupported_backup_format" | "decrypt_failed" | "unsupported_archive_format" | "archive_too_new";
+
+/** A backup or archive file that is not ours, is too new, or did not open (wrong passphrase or damaged). */
+export class BackupError extends WavvonError {
+  override name = "BackupError";
+  constructor(readonly kind: BackupErrorKind) {
+    super(kind);
+  }
+}

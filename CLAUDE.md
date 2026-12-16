@@ -3,7 +3,7 @@
 Guidance for working in this repo: `@wavvon/sdk`, the TypeScript SDK for
 programs (bots and apps) that talk to a Wavvon hub. The design is
 [sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md); this is
-its tier 1. Hub code lives in
+its tier 1 plus the tier-2 identity layer (devices, pairing, recovery, backup, home hubs). Hub code lives in
 [Wavvon-server](https://github.com/Wavvon/Wavvon-server), the REST spec and
 protocol docs in [Wavvon-docs](https://github.com/Wavvon/Wavvon-docs).
 
@@ -40,6 +40,7 @@ GitHub Actions workflow files: explain choices in the commit message.
      DH key record, publish (under a caller-chosen key) and the pin store; `dm.ts`/`dmCrypto.ts` E2E DMs (sdk-dm.md); `voice.ts` the voice room
      (sdk-voice.md: crypto, keys, pacing, events), `voiceTransport.ts` its
      only WebRTC code (werift, an optional peer dependency loaded on join).
+   - Tier 2 identity: `master.ts` master seed / DH scalar / prefs key, `identityWire.ts` cert, revocation, pairing and recovery bytes, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert REST, `recovery.ts` recovery REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages. Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating). Vectors: `test/identityVectors.test.ts`.
 3. **Conformance** - `test/conformance.test.ts` reads Wavvon-server
    `crates/identity/wire-vectors.json` (default path `../../server/...`, or
    `WAVVON_WIRE_VECTORS`). Strings starting with `@` refer to `fixtures`. It
@@ -68,8 +69,9 @@ GitHub Actions workflow files: explain choices in the commit message.
 - **Never send the seed** or any private key anywhere. Never invent a wire
   format: signed bytes come from wire-format.md and the vectors; a new one is
   a server-side change first. Never model a bot as an account or send
-  `is_bot`. Tier 1 has no pairing flow and no home-hub logic: a device identity only
-  *presents* a subkey cert it was handed, and `Dms` is pointed at the hub the
+  `is_bot`. The identity layer builds and verifies the
+  master-signed envelopes (`identityWire.ts`, `pairing.ts`); a device identity
+  *presents* a subkey cert, and `Dms` is pointed at the hub the
   program chooses. E2E DMs (`dm.ts`, `dmCrypto.ts`) never fall back to
   plaintext: that is the explicit `sendPlaintext`.
 

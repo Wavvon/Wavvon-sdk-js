@@ -1,5 +1,5 @@
 import createClient, { type Client } from "openapi-fetch";
-import { acceptDhKey, peerDhKey, publishDhKey, type DhPinStore } from "./dh.js";
+import { acceptDhKey, peerDhKey, publishDhKey, type DhPinStore, type DhSigner } from "./dh.js";
 import { authenticate, identityFromSeed, type AuthenticateOptions, type Identity, type Session } from "./auth.js";
 import { admitFarmToken, farmAuthUrl } from "./farm.js";
 import { HubIdentityChangedError, rotationAppliesTo, type HubKeyRotation } from "./rotation.js";
@@ -11,6 +11,7 @@ import { fetchWithRetry, type RetryOptions } from "./retry.js";
 /** Methods a retry cannot turn into a second write (RFC 9110 §9.2.2). */
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"]);
 import { joinVoice, type Voice } from "./voice.js";
+import { Dms, type DmsOptions } from "./dm.js";
 
 export type HubInfo = components["schemas"]["HubInfo"] & {
   /** Present while a key rotation's transition window is open. */
@@ -284,10 +285,11 @@ export class WavvonClient {
   /**
    * Publishes this program's DH key on this hub. Without it nobody can wrap a
    * voice key to the program and it cannot unwrap theirs. Returns false when
-   * the hub already held exactly this key.
+   * the hub already held exactly this key. `as` names the key to publish
+   * under when it is not the identity's own (a paired device and its master).
    */
-  publishDhKey(): Promise<boolean> {
-    return publishDhKey(this);
+  publishDhKey(opts?: { as?: DhSigner }): Promise<boolean> {
+    return publishDhKey(this, opts);
   }
 
   /**
@@ -311,6 +313,11 @@ export class WavvonClient {
    */
   joinVoice(channelId: string): Promise<Voice> {
     return joinVoice(this, channelId, this.dhPins);
+  }
+
+  /** E2E DMs on this hub; see `Dms`. Publish the DH key first. */
+  dms(opts: DmsOptions = {}): Dms {
+    return new Dms(this, { store: this.dhPins as DmsOptions["store"], ...opts });
   }
 
   // ---- events ----

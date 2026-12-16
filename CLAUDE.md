@@ -37,7 +37,7 @@ GitHub Actions workflow files: explain choices in the commit message.
      `webhooks.ts` dispatch and outgoing-webhook verification, reply types and
      the Request -> Response handler; `directory.ts` signed listings for a
      Wavvon directory (the same bytes the Wavvon clients build); `dh.ts` the
-     DH key record, publish and the pin store; `voice.ts` the voice room
+     DH key record, publish (under a caller-chosen key) and the pin store; `dm.ts`/`dmCrypto.ts` E2E DMs (sdk-dm.md); `voice.ts` the voice room
      (sdk-voice.md: crypto, keys, pacing, events), `voiceTransport.ts` its
      only WebRTC code (werift, an optional peer dependency loaded on join).
 3. **Conformance** - `test/conformance.test.ts` reads Wavvon-server
@@ -68,8 +68,10 @@ GitHub Actions workflow files: explain choices in the commit message.
 - **Never send the seed** or any private key anywhere. Never invent a wire
   format: signed bytes come from wire-format.md and the vectors; a new one is
   a server-side change first. Never model a bot as an account or send
-  `is_bot`. Tier 1 is community-axis only (no DMs E2E, no pairing flow, no home hub): a
-  device identity only *presents* a subkey cert it was handed.
+  `is_bot`. Tier 1 has no pairing flow and no home-hub logic: a device identity only
+  *presents* a subkey cert it was handed, and `Dms` is pointed at the hub the
+  program chooses. E2E DMs (`dm.ts`, `dmCrypto.ts`) never fall back to
+  plaintext: that is the explicit `sendPlaintext`.
 
 Code is authoritative over docs. When they disagree, follow the hub code and
 report the doc bug to Wavvon-docs.

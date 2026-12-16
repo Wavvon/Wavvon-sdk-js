@@ -127,6 +127,32 @@ export {
   type RecoverySettings,
 } from "./recovery.js";
 export {
+  buildHomeHubList,
+  ensureHomeHubDesignation,
+  getHomeHubDesignation,
+  homeHubListSigningBytes,
+  putHomeHubDesignation,
+  verifyHomeHubList,
+  type HomeHubList,
+} from "./homeHub.js";
+export {
+  PrefsBlobSync,
+  buildPrefsBlob,
+  decryptPrefsBlob,
+  encryptPrefsBlob,
+  getPrefsBlob,
+  prefsBlobSigningBytes,
+  putPrefsBlob,
+  resolvePrefsTargets,
+  verifyPrefsBlob,
+  type PrefsBlobContents,
+  type PrefsBlobSyncOptions,
+  type PrefsSnapshot,
+  type PrefsTargetsOptions,
+  type SavedSticker,
+  type SignedPrefsBlob,
+} from "./prefsBlob.js";
+export {
   WavvonClient,
   ok,
   type AppCommand,

@@ -80,6 +80,7 @@ export {
   type RevocationEntry,
 } from "./identityWire.js";
 export type { HubCallOptions, HubTarget } from "./hubHttp.js";
+export { hubInfo, publicClient } from "./publicClient.js";
 export {
   ensureSelfDeviceCert,
   listDeviceCerts,

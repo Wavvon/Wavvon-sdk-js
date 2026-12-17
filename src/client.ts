@@ -6,10 +6,8 @@ import { HubIdentityChangedError, rotationAppliesTo, type HubKeyRotation } from 
 import { HubError, ReplayUnavailableError, UnsupportedByHubError } from "./errors.js";
 import { EventStream, type EventStreamOptions, type HubEvent, type WebSocketCtor } from "./events.js";
 import type { components, paths } from "./generated/schema.js";
-import { fetchWithRetry, type RetryOptions } from "./retry.js";
+import { fetchWithRetry, IDEMPOTENT_METHODS, type RetryOptions } from "./retry.js";
 
-/** Methods a retry cannot turn into a second write (RFC 9110 §9.2.2). */
-const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"]);
 import { joinVoice, type JoinVoiceOptions, type Voice } from "./voice.js";
 import { Dms, type DmsOptions } from "./dm.js";
 

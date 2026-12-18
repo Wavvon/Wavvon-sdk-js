@@ -21,6 +21,7 @@ function fakeHub(capabilities: string[]) {
       return Response.json({ token: valid, scope: "member", canonical_pubkey: "me" });
     }
     if (req.headers.get("authorization") !== `Bearer ${valid}`) return new Response("expired", { status: 401 });
+    if (path === "/ws/ticket") return Response.json({ ticket: "k 1", expires_in: 30 });
     if (path === "/channels" && flaky-- > 0) return new Response(null, { status: 429 });
     if (path === "/me/app/commands") return new Response(null, { status: 200 });
     if (path === "/me/app/profile") {
@@ -51,6 +52,13 @@ function fakeHub(capabilities: string[]) {
 const fast = { baseDelayMs: 1, maxDelayMs: 1 };
 
 describe("WavvonClient", () => {
+  it("gives the socket URL with a ticket where the hub offers one, else the token", async () => {
+    const ticketed = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fakeHub(["ws.ticket"]).fetchImpl, retry: fast });
+    expect(await ticketed.socketUrl()).toBe("ws://hub/ws?ticket=k%201");
+    const older = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fakeHub([]).fetchImpl, retry: fast });
+    expect(await older.socketUrl()).toBe("ws://hub/ws?token=t1");
+  });
+
   it("adds the bearer, re-authenticates once on 401 and retries the call", async () => {
     const hub = fakeHub([]);
     const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: hub.fetchImpl, retry: fast });

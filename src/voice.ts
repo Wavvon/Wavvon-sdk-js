@@ -136,7 +136,7 @@ export type VoiceEvent =
     }
   /** A moderator removed this program from the room. The room is closed and not rejoined; joining again is allowed at once. */
   | { type: "kicked" }
-  /** The socket dropped, which ended the room on the hub; the SDK is joining again with a fresh key. */
+  /** The socket dropped, which ended the room on the hub; the SDK is joining again with a fresh key. If that fails, the error is reported and the room closes. */
   | { type: "rejoining" }
   /** A participant could not be given this program's key (no DH key, or a changed one), so it cannot hear it. */
   | { type: "key_skipped"; publicKey: string; reason: string }
@@ -617,20 +617,28 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     }
   }
 
+  /** A failed rejoin leaves no room on the hub, so it closes this one: `next()` ends after the error. */
   private async rejoin() {
     this.inRoom = false;
     this.link?.close();
     this.link = undefined;
     this.emit({ type: "rejoining" });
     try {
-      await this.establish(this._channelId);
+      while (!(await this.establish(this._channelId, true))) {
+        // The socket dropped again: what was asked went with it, so ask again.
+      }
     } catch (e) {
+      if (this.stopped) return;
       this.fail(e);
+      this.shutdown();
     }
   }
 
-  /** `voice_join` to an open session: joined, audio connected, key offered. */
-  private async establish(channelId: string) {
+  /**
+   * `voice_join` to an open session: joined, audio connected, key offered.
+   * False when, on a rejoin (`again`), the socket dropped once more.
+   */
+  private async establish(channelId: string, again = false): Promise<boolean> {
     this.stream.send({ type: "voice_join", channel_id: channelId });
     let joined: Raw;
     for (;;) {
@@ -640,6 +648,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         joined = ev as unknown as Raw;
         break;
       }
+      if (ev.type === "hello" && again) return false;
       if (ev.type === "error" && ev.context === "voice_join") throw new VoiceError("refused", ev.message);
     }
 
@@ -658,6 +667,10 @@ export class Voice implements AsyncIterable<VoiceEvent> {
           break;
         }
         if (ev.type === "error" && ev.context === "voice_rtc_offer") throw new VoiceError("refused", ev.message);
+        if (ev.type === "hello" && again) {
+          offer.close();
+          return false;
+        }
         deferred.push(ev);
       }
     } catch (e) {
@@ -698,6 +711,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this.inRoom = true;
     void this.offerTo(participants.map((p) => p.publicKey).filter((k) => k !== this.me));
     for (const ev of deferred) this.handleEvent(ev);
+    return true;
   }
 
   /** A peer's DH key, looked up once per room: it is pinned, so a second answer would be the same or a refusal. */

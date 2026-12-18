@@ -417,18 +417,18 @@ export class WavvonClient {
    * The hub WebSocket URL `connect()` opens: a single-use ticket when the hub
    * offers `ws.ticket`, else the session token. For a program that hands the
    * socket to another context and keeps the session here. A ticket is good for
-   * one connection: ask again for each.
+   * one connection: ask again for each. On a hub that offers tickets a failed
+   * ticket request throws (`HubError`, `HubUnavailableError`): the token is
+   * never put in the URL there.
    */
   async socketUrl(): Promise<string> {
     const { token } = await this.currentSession();
     const base = `${this.hubUrl.replace(/^http/, "ws")}/ws`;
     // A single-use ticket keeps the session token out of URLs, and so out of
-    // proxy logs. An older hub only takes the token, and a ticket request that
-    // fails falls back to it: the socket then answers 401 and the stream
-    // re-authenticates as before.
+    // proxy logs. Only an older hub, without tickets, gets the token.
     if (await this.hasCapability("ws.ticket")) {
-      const { data } = await this.rest.POST("/ws/ticket");
-      if (data) return `${base}?ticket=${encodeURIComponent(data.ticket)}`;
+      const { ticket } = ok(await this.rest.POST("/ws/ticket"));
+      return `${base}?ticket=${encodeURIComponent(ticket)}`;
     }
     return `${base}?token=${encodeURIComponent(token)}`;
   }

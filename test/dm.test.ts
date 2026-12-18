@@ -145,7 +145,7 @@ function fakeHub(caps: string[] = CAPS) {
     if (path === "/conversations") return Response.json([conv(), { id: "g", conv_type: "group", members: ["a", "b", "c"] }]);
     if (path === "/conversations/c1") return Response.json(conv());
     if (path === "/conversations/c1/messages" && req.method === "POST") {
-      const b = (await req.json()) as { encrypted_envelope?: DmEnvelopeV3; content?: string };
+      const b = (await req.json()) as { encrypted_envelope?: DmEnvelopeV3; content?: string; left_out_devices?: string[] };
       posted.push(b);
       const env = b.encrypted_envelope;
       if (env) {
@@ -156,14 +156,18 @@ function fakeHub(caps: string[] = CAPS) {
         for (const m of members) if (m !== who.canonical && masterOf(m)) masters.add(masterOf(m)!);
         const out: Record<string, unknown> = {};
         let missing = false;
+        const leftOut = b.left_out_devices ?? [];
+        const live = new Set<string>();
         for (const m of masters) {
           const l = list(m);
           out[m] = l;
           for (const d of l.devices) {
+            live.add(d.record.device_id);
             if (d.record.device_id === env.sender_device_id) continue;
-            if (!env.slots.some((s) => s.device_id === d.record.device_id)) missing = true;
+            if (!env.slots.some((s) => s.device_id === d.record.device_id) && !leftOut.includes(d.record.device_id)) missing = true;
           }
         }
+        if (leftOut.some((id) => !live.has(id) || env.slots.some((s) => s.device_id === id))) return new Response("left_out_devices", { status: 400 });
         if (missing) return Response.json({ error: "devices_changed", masters: out }, { status: 409 });
       }
       const m: Stored = {
@@ -342,6 +346,25 @@ describe("Dms (envelope v3)", () => {
     expect(changed).toMatchObject({ master: bobMaster, deviceId: row!.record.device_id });
     await alice.dms.acceptDeviceKey(bobMaster, row!.record.device_id);
     await expect(alice.dms.sendText("c1", "y")).resolves.toMatchObject({ devices: 1 });
+    void bob;
+  });
+
+  it("a blocked device of two is left out and named, and the other still gets the message", async () => {
+    const { hub, alice, bob } = await setup();
+    const bobPhone = party(hub, paired("0b".repeat(32), "0d".repeat(32)));
+    await bobPhone.client.devices().start();
+    await alice.dms.sendText("c1", "hello");
+    const bobMaster = B.master!.publicKey;
+    const row = [...hub.devices.get(bobMaster)!.values()].find((r) => r.record.signer_pubkey === B.publicKey)!;
+    const forged = { ...row.record, dh_pubkey_hex: "11".repeat(32) };
+    const { buildDeviceKeyRecord } = await import("../src/deviceWire.js");
+    row.record = buildDeviceKeyRecord({ signer: B, cert: forged.signer_cert, deviceId: forged.device_id, dhPubkeyHex: forged.dh_pubkey_hex, label: forged.label, issuedAt: forged.issued_at });
+    alice.client.devices().invalidate(bobMaster);
+    await expect(alice.dms.sendText("c1", "to the phone")).resolves.toMatchObject({ devices: 1 });
+    const body = hub.posted.at(-1) as { encrypted_envelope: DmEnvelopeV3; left_out_devices: string[] };
+    expect(body.left_out_devices).toEqual([row.record.device_id]);
+    expect(body.encrypted_envelope.slots.map((s) => s.device_id)).not.toContain(row.record.device_id);
+    expect(texts(await bobPhone.dms.messages("c1"))).toEqual(["hello", "to the phone"]);
     void bob;
   });
 

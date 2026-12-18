@@ -104,6 +104,21 @@ describe("voice rejoin", () => {
     expect(voice.senderId).toBe(3);
   });
 
+  it("reports rejoined once the room is back, ahead of what the hub sent during the join", async () => {
+    const { voice, sent, push } = await joined();
+    push({ type: "hello" });
+    await until(sent, "voice_join", 2);
+    push({ type: "voice_joined", channel_id: "room", sender_id: 2, participants: [], voice_token: "t2" });
+    await until(sent, "voice_rtc_offer", 2);
+    push({ type: "voice_hands", channel_id: "room", public_keys: ["peer"] });
+    push({ type: "voice_rtc_answer", sdp: "answer" });
+    for (let i = 0; i < 50 && voice.senderId !== 2; i++) await tick();
+    voice.shutdown();
+    const types = (await drain(voice)).map((e) => e.type);
+    expect(types.slice(0, 2)).toEqual(["rejoining", "rejoined"]);
+    expect(types.indexOf("rejoined")).toBeLessThan(types.indexOf("hands"));
+  });
+
   it("closes the room when the rejoin fails", async () => {
     const { voice, sent, push } = await joined();
     push({ type: "hello" });

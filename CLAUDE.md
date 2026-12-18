@@ -37,14 +37,22 @@ GitHub Actions workflow files: explain choices in the commit message.
      the public media URLs; `events.ts` the WebSocket stream and frame types;
      `webhooks.ts` dispatch and outgoing-webhook verification, reply types and
      the Request -> Response handler; `directory.ts` signed listings for a
-     Wavvon directory (the same bytes the Wavvon clients build); `dh.ts` the
-     DH key record, publish (under a caller-chosen key) and the pin store; `dm.ts`/`dmCrypto.ts` E2E DMs (sdk-dm.md); `voice.ts` the voice room
-     (sdk-voice.md: crypto, keys, pacing, events), `voiceTransport.ts` the transport
+     Wavvon directory (the same bytes the Wavvon clients build);
+     multi-device E2E DMs (multi-device-dms.md, sdk-dm.md): `deviceWire.ts` the
+     device key record, retirement and idle policy bytes; `deviceKeys.ts`
+     `Devices`: this install's random X25519 device key in the `KeyStore`,
+     publication on every home hub, seen reports, the idle setting, device
+     lists verified client-side (a hub may hide a device, never add one), the
+     master and device pins and their notices, and giving itself up when
+     detached; `dm.ts`/`dmCrypto.ts` envelope v3 (body sealed once, one slot
+     per device through a ratchet per device pair); `history.ts` the history
+     bundle handed over at pairing; `voice.ts` the voice room
+     (sdk-voice.md: crypto, keys wrapped to the device each listener joined with, pacing, events), `voiceTransport.ts` the transport
      types, with `voiceTransportBrowser.ts` (native RTCPeerConnection) and
      `voiceTransportWerift.ts` (Node, optional peer dependency loaded on join
      through a variable specifier so no bundler pulls it; `test/voiceBundle.test.ts`
      guards that), `voiceTransportSelect.ts`; `voiceOps.ts` the floor, pins and kick REST calls; `streamRtc.ts` screen shares through the hub and `cameraMesh.ts` peer-to-peer cameras (browser only, both on `rtcSignal.ts`); `voiceSealer.ts` the worker-safe frame sealer (entry `@wavvon/sdk/voice-sealer`, Uint8Array only, guarded by `test/voiceBundle.test.ts`).
-   - Tier 2 identity: `master.ts` master seed / DH scalar / prefs key, `identityWire.ts` cert, revocation, pairing and recovery bytes, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert REST, `recovery.ts` recovery REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages, `homeHub.ts` the home-hub designation, `prefsBlob.ts` the encrypted prefs blob and `PrefsBlobSync` (pull/push protocol, no app state). Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating). The one exception is `registerDeviceCert`/`ensureSelfDeviceCert`: the hub requires the session of the very key the cert names, so they take a logged-in `WavvonClient`, not a URL. Vectors: `test/identityVectors.test.ts`.
+   - Tier 2 identity: `master.ts` master seed / ECIES scalar / prefs key, `identityWire.ts` cert, revocation, pairing and recovery bytes, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert REST, `recovery.ts` recovery REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages, `homeHub.ts` the home-hub designation, `prefsBlob.ts` the encrypted prefs blob and `PrefsBlobSync` (pull/push protocol, no app state). Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating). The one exception is `registerDeviceCert`/`ensureSelfDeviceCert`: the hub requires the session of the very key the cert names, so they take a logged-in `WavvonClient`, not a URL. Vectors: `test/identityVectors.test.ts`.
 3. **Conformance** - `test/conformance.test.ts` reads Wavvon-server
    `crates/identity/wire-vectors.json` (default path `../../server/...`, or
    `WAVVON_WIRE_VECTORS`). Strings starting with `@` refer to `fixtures`. It
@@ -123,8 +131,8 @@ tier-2 identity layer against a running hub that is not invite-only (or give
 revocation, pairing, home hub, prefs blob sync, ratchet DMs between three
 identities including a paired device whose canonical key is not its master, and
 the typed socket frames. It uses fresh random identities and spaces its
-requests under the hub's per-IP limiter. Step 7f is informational: a paired
-device cannot read the other device's own messages (`own_message`).
+requests under the hub's per-IP limiter. Every device of a user reads every
+message sent after it was linked, its own other devices' included.
 
 ## Git
 

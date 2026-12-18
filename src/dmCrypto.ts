@@ -1,6 +1,8 @@
-// The pure half of E2E DMs (sdk-dm.md, e2e-encryption.md): signing bytes, the
-// 1:1 double ratchet (v2) and the static v1 receive path. No I/O, no clock;
-// nonces and ephemeral scalars are arguments so the vectors can pin them.
+// The pure half of E2E DMs (sdk-dm.md, multi-device-dms.md): envelope v3
+// signing bytes, the body sealed once under a message key K, the slot that
+// wraps K for one device, and the pairwise double ratchet between two device
+// DM keys that produces each slot's key. No I/O, no clock; nonces and
+// ephemeral scalars are arguments so the vectors can pin them.
 
 import { gcm } from "@noble/ciphers/aes.js";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
@@ -9,7 +11,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import type { SubkeyCert } from "./auth.js";
 import { subkeyCertSigningBytes } from "./auth.js";
-import { bytesToHex, concatBytes, hexToBytes, u64le, utf8 } from "./bytes.js";
+import { bytesToHex, concatBytes, hexToBytes, u32le, u64le, utf8, writeStr } from "./bytes.js";
 import { DmError } from "./errors.js";
 import type { components } from "./generated/schema.js";
 
@@ -34,68 +36,61 @@ export function decodeDmPlaintext(bytes: Uint8Array): DmPlaintext {
   } catch {
     throw new DmError("malformed", "the plaintext is not JSON");
   }
-  const out: DmPlaintext = { content: json.content ?? "" };
+  const out: DmPlaintext = { content: typeof json.content === "string" ? json.content : "" };
   if (Array.isArray(json.attachments) && json.attachments.length) out.attachments = json.attachments;
   return out;
 }
 
-export interface DmEnvelope {
-  sender_pubkey: string;
-  conv_id: string;
-  ciphertext_hex: string;
-  nonce_hex: string;
+/** One wrap of the message key K, for one device. */
+export interface DmSlot {
+  device_id: string;
+  /** The ratchet public key of the pair session the slot was sealed in. */
   dh_pubkey_hex: string;
-  signature_hex: string;
-  v?: number;
-  message_index?: number;
-  prev_count?: number;
+  message_index: number;
+  prev_count: number;
+  key_ct_hex: string;
+}
+
+/** The only encrypted 1:1 envelope (wire-format.md, "DM envelope v3"). */
+export interface DmEnvelopeV3 {
+  v: 3;
+  conv_id: string;
+  message_id: string;
+  /** The sender's canonical (roster) pubkey. */
+  sender_pubkey: string;
+  sender_device_id: string;
   signer_cert?: SubkeyCert | null;
+  body_nonce_hex: string;
+  body_ct_hex: string;
+  slots: DmSlot[];
+  signature_hex: string;
 }
 
-/** X25519 of the program's own static DH secret with a peer key (`Identity.dh`). */
-export type DhFn = (peerPublic: Uint8Array) => Uint8Array;
-
-const MAX_SKIP = 1000;
-
-const writeStr = (s: string): Uint8Array => {
-  const b = utf8(s);
-  const len = new Uint8Array(4);
-  new DataView(len.buffer).setUint32(0, b.length, true);
-  return concatBytes(len, b);
-};
-
-const u32le = (n: number): Uint8Array => {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, n, true);
-  return b;
-};
-
-/** Signed over a 1:1 static (v1) envelope. */
-export function dmEnvelopeSigningBytes(convId: string, ciphertextHex: string, nonceHex: string, dhPubkeyHex: string): Uint8Array {
-  return concatBytes(
-    utf8("wavvon/dm-ciphertext/v1\0"),
-    writeStr(convId),
-    writeStr(ciphertextHex),
-    writeStr(nonceHex),
-    writeStr(dhPubkeyHex),
-  );
-}
-
-/** Signed over a double-ratchet (v2) envelope. */
-export function drEnvelopeSigningBytes(
+/** Signing bytes of an envelope v3; slots are sorted by `device_id` here, whatever order they travel in. */
+export function dmV3SigningBytes(
   convId: string,
-  messageIndex: number,
-  prevCount: number,
-  ciphertextHex: string,
-  dhPubkeyHex: string,
+  messageId: string,
+  senderDeviceId: string,
+  bodyNonceHex: string,
+  bodyCtHex: string,
+  slots: DmSlot[],
 ): Uint8Array {
+  const sorted = [...slots].sort((a, b) => (a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0));
   return concatBytes(
-    utf8("wavvon/dm-ciphertext/v2\0"),
+    utf8("wavvon/dm-ciphertext/v3\0"),
     writeStr(convId),
-    u32le(messageIndex),
-    u32le(prevCount),
-    writeStr(ciphertextHex),
-    writeStr(dhPubkeyHex),
+    writeStr(messageId),
+    writeStr(senderDeviceId),
+    writeStr(bodyNonceHex),
+    writeStr(bodyCtHex),
+    u32le(sorted.length),
+    ...sorted.flatMap((s) => [
+      writeStr(s.device_id),
+      writeStr(s.dh_pubkey_hex),
+      u32le(s.message_index),
+      u32le(s.prev_count),
+      writeStr(s.key_ct_hex),
+    ]),
   );
 }
 
@@ -126,6 +121,45 @@ export function federatedPlaintextDmV2SigningBytes(
   );
 }
 
+// ---- body and slots ----
+
+const bodyAad = (convId: string, messageId: string) => concatBytes(utf8(convId), utf8(messageId));
+
+/** A fresh random message key K. */
+export function generateMessageKey(): Uint8Array {
+  return randomBytes(32);
+}
+
+/** AES-256-GCM(K, nonce, plaintext), AAD `conv_id || message_id`. */
+export function dmV3BodySeal(messageKey: Uint8Array, nonce: Uint8Array, convId: string, messageId: string, plaintext: Uint8Array): Uint8Array {
+  return gcm(messageKey, nonce, bodyAad(convId, messageId)).encrypt(plaintext);
+}
+
+export function dmV3BodyOpen(messageKey: Uint8Array, nonce: Uint8Array, convId: string, messageId: string, ciphertext: Uint8Array): Uint8Array {
+  if (nonce.length !== 12) throw new DmError("malformed", "body nonce is not 12 bytes");
+  try {
+    return gcm(messageKey, nonce, bodyAad(convId, messageId)).decrypt(ciphertext);
+  } catch {
+    throw new DmError("decryption_failed");
+  }
+}
+
+/** A slot's ciphertext: AES-256-GCM(mk, derive_nonce(mk), K), 48 bytes. */
+export function dmV3SlotSeal(ratchetKey: Uint8Array, messageKey: Uint8Array): Uint8Array {
+  return gcm(ratchetKey, deriveNonce(ratchetKey)).encrypt(messageKey);
+}
+
+export function dmV3SlotOpen(ratchetKey: Uint8Array, keyCt: Uint8Array): Uint8Array {
+  let k: Uint8Array;
+  try {
+    k = gcm(ratchetKey, deriveNonce(ratchetKey)).decrypt(keyCt);
+  } catch {
+    throw new DmError("decryption_failed");
+  }
+  if (k.length !== 32) throw new DmError("malformed", "a slot does not carry a 32-byte key");
+  return k;
+}
+
 // ---- key schedule ----
 
 export function kdfRk(rk: Uint8Array, dhOutput: Uint8Array): [Uint8Array, Uint8Array] {
@@ -142,23 +176,14 @@ export function deriveNonce(messageKey: Uint8Array): Uint8Array {
   return hkdf(sha256, messageKey, new Uint8Array(0), utf8("wavvon/dr-nonce/v2"), 12);
 }
 
-/** AES-256-GCM key of a v1 static DM: symmetric, either side derives it. */
-export function dmKeyV1(sharedSecret: Uint8Array, convId: string): Uint8Array {
-  return hkdf(sha256, sharedSecret, utf8(convId), utf8("wavvon/dm-key/v1"), 32);
+/** `rk0 = HKDF(X25519(own device, peer device), salt = conv_id, info "wavvon/dr-init/v3")`; the same on both sides. */
+export function drRootKey(ownDeviceSecret: Uint8Array, theirDevicePub: Uint8Array, convId: string): Uint8Array {
+  return hkdf(sha256, agree(ownDeviceSecret, theirDevicePub), utf8(convId), utf8("wavvon/dr-init/v3"), 32);
 }
 
-/** Opens a v1 static envelope's ciphertext. `shared` = X25519(own static, envelope.dh_pubkey_hex). */
-export function openDmV1(shared: Uint8Array, convId: string, nonceHex: string, ciphertextHex: string): Uint8Array {
-  try {
-    return gcm(dmKeyV1(shared, convId), hexToBytes(nonceHex)).decrypt(hexToBytes(ciphertextHex));
-  } catch {
-    throw new DmError("decryption_failed");
-  }
-}
+// ---- pairwise double ratchet ----
 
-// ---- double ratchet ----
-
-/** The persisted shape; the same fields the Wavvon clients store. */
+/** The persisted shape of one device-pair session. */
 export interface DrSession {
   rk: string;
   cks: string | null;
@@ -185,6 +210,13 @@ export function newRatchetKey(): RatchetKey {
   return { priv, pub: x25519.getPublicKey(priv) };
 }
 
+/** A ratchet key from a fixed scalar (vectors). */
+export function ratchetKeyFrom(priv: Uint8Array): RatchetKey {
+  return { priv, pub: x25519.getPublicKey(priv) };
+}
+
+const MAX_SKIP = 1000;
+
 function pub32(hex: string): Uint8Array {
   let b: Uint8Array;
   try {
@@ -204,13 +236,14 @@ function agree(priv: Uint8Array, pub: Uint8Array): Uint8Array {
   }
 }
 
-function rootKey0(dh: DhFn, theirStatic: Uint8Array, convId: string): Uint8Array {
-  return hkdf(sha256, dh(theirStatic), utf8(convId), utf8("wavvon/dr-init/v2"), 32);
-}
-
-/** The side that sends first: its ephemeral key is the first ratchet key. */
-export function drInitiator(dh: DhFn, theirStatic: Uint8Array, convId: string, eph: RatchetKey = newRatchetKey()): DrSession {
-  const [rk, cks] = kdfRk(rootKey0(dh, theirStatic, convId), agree(eph.priv, theirStatic));
+/** The device that sends first in a pair: its ephemeral key is the first ratchet key. */
+export function drInitiator(
+  ownDeviceSecret: Uint8Array,
+  theirDevicePub: Uint8Array,
+  convId: string,
+  eph: RatchetKey = newRatchetKey(),
+): DrSession {
+  const [rk, cks] = kdfRk(drRootKey(ownDeviceSecret, theirDevicePub, convId), agree(eph.priv, theirDevicePub));
   return {
     rk: bytesToHex(rk),
     cks: bytesToHex(cks),
@@ -225,16 +258,16 @@ export function drInitiator(dh: DhFn, theirStatic: Uint8Array, convId: string, e
   };
 }
 
-/** The side that receives first, initialised from the initiator's first ratchet key. */
+/** The device that receives first, initialised from the initiator's first ratchet key. */
 export function drResponder(
-  dh: DhFn,
-  theirStatic: Uint8Array,
+  ownDeviceSecret: Uint8Array,
+  theirDevicePub: Uint8Array,
   convId: string,
   incomingDhrHex: string,
   eph: RatchetKey = newRatchetKey(),
 ): DrSession {
   const incoming = pub32(incomingDhrHex);
-  const [rk1, ckr] = kdfRk(rootKey0(dh, theirStatic, convId), dh(incoming));
+  const [rk1, ckr] = kdfRk(drRootKey(ownDeviceSecret, theirDevicePub, convId), agree(ownDeviceSecret, incoming));
   const [rk, cks] = kdfRk(rk1, agree(eph.priv, incoming));
   return {
     rk: bytesToHex(rk),
@@ -250,24 +283,11 @@ export function drResponder(
   };
 }
 
-export interface Sealed {
-  session: DrSession;
-  ciphertext: Uint8Array;
-  index: number;
-  prev: number;
-}
-
-/** Seals with the next sending key and advances the chain; `session` is not modified. */
-export function drSeal(session: DrSession, plaintext: Uint8Array): Sealed {
+/** The next sending message key of a session, and the session advanced past it; `session` is not modified. */
+export function drNextSendKey(session: DrSession): { session: DrSession; messageKey: Uint8Array; index: number; prev: number } {
   if (!session.cks) throw new DmError("no_session");
   const [mk, next] = kdfCk(hexToBytes(session.cks));
-  const ciphertext = gcm(mk, deriveNonce(mk)).encrypt(plaintext);
-  return {
-    session: { ...session, cks: bytesToHex(next), ns: session.ns + 1 },
-    ciphertext,
-    index: session.ns,
-    prev: session.pn,
-  };
+  return { session: { ...session, cks: bytesToHex(next), ns: session.ns + 1 }, messageKey: mk, index: session.ns, prev: session.pn };
 }
 
 function skip(state: DrSession, dhr: string, ckHex: string, from: number, to: number): string {
@@ -281,35 +301,28 @@ function skip(state: DrSession, dhr: string, ckHex: string, from: number, to: nu
   return bytesToHex(ck);
 }
 
-function openWith(mk: Uint8Array, ciphertext: Uint8Array): Uint8Array {
-  try {
-    return gcm(mk, deriveNonce(mk)).decrypt(ciphertext);
-  } catch {
-    throw new DmError("decryption_failed");
-  }
-}
-
 /**
- * e2e-encryption.md "1:1 DM Encryption - v2", receive side: skipped-key cache,
- * DH-ratchet step on a new remote key, chain advance. Works on a copy and
- * returns it; a caller keeps the new session only when this returned.
+ * The receive side of a pair session: skipped-key cache, DH-ratchet step on a
+ * new remote key, chain advance. `open` is tried with the message key it
+ * yields; the returned session is kept only when `open` succeeded.
  */
-export function drOpen(
+export function drReceive<T>(
   session: DrSession,
   dhPubHex: string,
   index: number,
   prev: number,
-  ciphertext: Uint8Array,
+  open: (messageKey: Uint8Array) => T,
   eph: () => RatchetKey = newRatchetKey,
-): { session: DrSession; plaintext: Uint8Array } {
+): { session: DrSession; value: T } {
   if (!Number.isInteger(index) || index < 0 || index > 0xffffffff || !Number.isInteger(prev) || prev < 0 || prev > 0xffffffff) {
     throw new DmError("malformed", "message_index or prev_count is not a u32");
   }
   const state: DrSession = { ...session, mkskipped: { ...session.mkskipped } };
   const cached = state.mkskipped[`${dhPubHex}:${index}`];
   if (cached) {
+    const value = open(hexToBytes(cached));
     delete state.mkskipped[`${dhPubHex}:${index}`];
-    return { session: state, plaintext: openWith(hexToBytes(cached), ciphertext) };
+    return { session: state, value };
   }
   if (state.dhr !== dhPubHex) {
     if (state.ckr) state.ckr = skip(state, state.dhr ?? "", state.ckr, state.nr, prev);
@@ -330,13 +343,13 @@ export function drOpen(
   if (!state.ckr) throw new DmError("no_session");
   const ck = skip(state, dhPubHex, state.ckr, state.nr, index);
   const [mk, nextCk] = kdfCk(hexToBytes(ck));
-  const plaintext = openWith(mk, ciphertext);
+  const value = open(mk);
   state.ckr = bytesToHex(nextCk);
   state.nr = index + 1;
-  return { session: state, plaintext };
+  return { session: state, value };
 }
 
-// ---- envelope verification ----
+// ---- verification ----
 
 /** Whether a SubkeyCert's master signature verifies. */
 export function verifySubkeyCert(cert: SubkeyCert): boolean {
@@ -348,38 +361,22 @@ export function verifySubkeyCert(cert: SubkeyCert): boolean {
 }
 
 /**
- * Whether `sender` (the member the hub names) signed this envelope for
- * conversation `convId`: directly, or through a device whose SubkeyCert
- * chains to a master. The envelope must be signed by the cert's subkey and the
- * cert by its master. That master is the sender's key only for an account that
- * began on a paired device; an account that began on one device has a canonical
- * key that is not its master, and the hub binds the cert to the session's
- * master, not to the sender. A reader cannot tell the two apart from the
- * envelope, so `pinnedMaster` (the master it first saw for this sender), when
- * given, must match a cert master that differs from the sender.
- * The hub verified too; a program does not rely on that.
+ * Whether the envelope is well-formed for `convId` and `sender` and signed:
+ * by the cert's subkey, the cert by its master, or by `sender` itself when no
+ * cert rides along. Which master a sender may present (the pin) and which
+ * device signed (the device list) are the caller's checks.
  */
-export function verifyDmEnvelope(convId: string, env: DmEnvelope, sender: string, pinnedMaster?: string): boolean {
+export function verifyDmEnvelopeV3(convId: string, env: DmEnvelopeV3, sender: string): boolean {
   try {
-    if (env.sender_pubkey !== sender || env.conv_id !== convId) return false;
-    const signed =
-      env.v === 2
-        ? drEnvelopeSigningBytes(convId, u32Of(env.message_index), u32Of(env.prev_count), env.ciphertext_hex, env.dh_pubkey_hex)
-        : dmEnvelopeSigningBytes(convId, env.ciphertext_hex, env.nonce_hex, env.dh_pubkey_hex);
+    if (env.v !== 3 || env.sender_pubkey !== sender || env.conv_id !== convId || !Array.isArray(env.slots)) return false;
     let signer = sender;
     if (env.signer_cert) {
-      const master = env.signer_cert.master_pubkey;
       if (!verifySubkeyCert(env.signer_cert)) return false;
-      if (master !== sender && pinnedMaster !== undefined && master !== pinnedMaster) return false;
       signer = env.signer_cert.subkey_pubkey;
     }
+    const signed = dmV3SigningBytes(env.conv_id, env.message_id, env.sender_device_id, env.body_nonce_hex, env.body_ct_hex, env.slots);
     return ed25519.verify(hexToBytes(env.signature_hex), signed, hexToBytes(signer));
   } catch {
     return false;
   }
-}
-
-function u32Of(n: number | undefined): number {
-  if (n === undefined || !Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new TypeError("not a u32");
-  return n;
 }

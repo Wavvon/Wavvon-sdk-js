@@ -1,5 +1,4 @@
 import createClient, { type Client } from "openapi-fetch";
-import { acceptDhKey, peerDhKey, publishDhKey, type DhPinStore, type DhSigner } from "./dh.js";
 import { authenticate, identityFromSeed, type AuthenticateOptions, type Identity, type Session } from "./auth.js";
 import { admitFarmToken, farmAuthUrl } from "./farm.js";
 import { HubIdentityChangedError, rotationAppliesTo, type HubKeyRotation } from "./rotation.js";
@@ -10,6 +9,8 @@ import { fetchWithRetry, IDEMPOTENT_METHODS, type RetryOptions } from "./retry.j
 
 import { joinVoice, type JoinVoiceOptions, type Voice } from "./voice.js";
 import { Dms, type DmsOptions } from "./dm.js";
+import type { HubCallOptions } from "./hubHttp.js";
+import { Devices, type DevicesOptions, type KeyStore } from "./deviceKeys.js";
 
 export type HubInfo = components["schemas"]["HubInfo"] & {
   /** Present while a key rotation's transition window is open. */
@@ -93,8 +94,16 @@ export interface WavvonClientOptions {
   fetch?: typeof fetch;
   /** Defaults to globalThis.WebSocket (Node >= 22, browsers). */
   WebSocket?: WebSocketCtor;
-  /** Pinned peer DH keys (voice). Default: in memory, so pins last as long as the process. */
-  dhPins?: DhPinStore;
+  /**
+   * Where this install's device DM key, the master and device pins and the
+   * ratchet sessions live (DMs and voice). Default: in memory, so the program
+   * is a new device on every start. Persist it to stay the same device.
+   */
+  keyStore?: KeyStore;
+  /** The label and default idle setting this device publishes; see `Devices`. */
+  device?: Omit<DevicesOptions, "store">;
+  /** @internal The device layer of the client this one visits for (alliance voice). */
+  devices?: Devices;
 }
 
 /** How long a refused login stands for the requests that come after it. */
@@ -120,14 +129,14 @@ export class WavvonClient {
   private infoStale = false;
   private _state: SessionState = "signed-out";
   private stateHandlers = new Set<(s: SessionState) => void>();
-  private readonly dhPins: DhPinStore;
+  private _devices: Devices | undefined;
 
   constructor(private readonly opts: WavvonClientOptions) {
     this.hubUrl = opts.hubUrl.replace(/\/+$/, "");
     if (opts.identity) this.identity = opts.identity;
     else if (opts.seed !== undefined) this.identity = identityFromSeed(opts.seed);
     else throw new TypeError("WavvonClient needs a seed or an identity");
-    this.dhPins = opts.dhPins ?? new Map<string, string>();
+    this._devices = opts.devices;
     this._hubPublicKey = opts.hubPublicKey;
     this.capsCache = opts.capabilities ? [...opts.capabilities] : undefined;
     if (opts.session) {
@@ -217,6 +226,11 @@ export class WavvonClient {
       }
     })();
     return this.loggingIn;
+  }
+
+  /** @internal The fetch and retry policy this client was built with, for the session-less identity calls. */
+  get httpOptions(): HubCallOptions {
+    return { fetch: this.opts.fetch, retry: this.opts.retry };
   }
 
   private setState(s: SessionState) {
@@ -316,41 +330,27 @@ export class WavvonClient {
     ok(await this.rest.PUT("/me/app/subscriptions", { body: { subscriptions } }));
   }
 
-  // ---- DH key and voice (sdk-voice.md) ----
+  // ---- devices, DMs and voice (multi-device-dms.md, sdk-voice.md) ----
 
   /**
-   * Publishes this program's DH key on this hub. Without it nobody can wrap a
-   * voice key to the program and it cannot unwrap theirs. Returns false when
-   * the hub already held exactly this key. `as` names the key to publish
-   * under when it is not the identity's own (a paired device and its master).
+   * This install's device DM key and everyone's device lists, one per client.
+   * Call `devices().start(stream)` on connect: it publishes the record to every
+   * home hub, reports use every 24 hours and follows `dm_devices_changed`.
    */
-  publishDhKey(opts?: { as?: DhSigner }): Promise<boolean> {
-    return publishDhKey(this, opts);
+  devices(): Devices {
+    this._devices ??= new Devices(this, { ...this.opts.device, store: this.opts.keyStore });
+    return this._devices;
   }
 
   /**
-   * A peer's verified, pinned X25519 key. The first key seen is pinned; a
-   * different validly signed one throws DhKeyChangedError and is not used. No
-   * key throws RecipientHasNoKeyError; a transient failure is never either.
-   */
-  peerDhKey(pubkey: string): Promise<Uint8Array> {
-    return peerDhKey(this, this.dhPins, pubkey);
-  }
-
-  /** The program checked a changed key and accepts it: re-pins what the hub now holds. */
-  acceptDhKey(pubkey: string): Promise<void> {
-    return acceptDhKey(this, this.dhPins, pubkey);
-  }
-
-  /**
-   * Publishes the DH key, joins the channel's voice room on a socket of its
+   * Publishes the device record, joins the channel's voice room on a socket of its
    * own and opens the audio session. Needs `channels.voice` and
    * `voice.webrtc`; on Node also the optional `werift` package, in a browser
    * the platform's RTCPeerConnection. Pass `stream` to ride the program's
    * main socket instead of opening one.
    */
   joinVoice(channelId: string, opts: JoinVoiceOptions = {}): Promise<Voice> {
-    return joinVoice(this, channelId, this.dhPins, opts);
+    return joinVoice(this, channelId, this.devices(), opts);
   }
 
   /**
@@ -358,7 +358,7 @@ export class WavvonClient {
    * its member with a short-lived grant; the owning hub re-checks it and
    * admits a voice-only visitor session, on a socket of its own. Needs
    * `voice.alliance` on both hubs. The returned `Voice` talks to the owning
-   * hub: its REST calls (floor, pins) and DH key lookups go there too.
+   * hub: its REST calls (floor, pins) go there; the device record travels inline in the join, so nothing is published there.
    */
   async joinAllianceVoice(
     allianceId: string,
@@ -381,13 +381,13 @@ export class WavvonClient {
       identity: this.identity,
       allianceVoiceGrant: minted.grant,
       hubPublicKey: minted.ownerHubPubkey,
-      dhPins: this.dhPins,
+      devices: this.devices(),
       fetch: this.opts.fetch,
       WebSocket: this.opts.WebSocket,
       retry: this.opts.retry,
       authAtFarm: this.opts.authAtFarm,
     });
-    return joinVoice(visitor, channelId, this.dhPins, joinOpts);
+    return joinVoice(visitor, channelId, this.devices(), joinOpts);
   }
 
   /**
@@ -406,9 +406,9 @@ export class WavvonClient {
     return { grant: minted.grant, ownerHubUrl: minted.owner_hub_url, ownerHubPubkey: minted.owner_hub_pubkey };
   }
 
-  /** E2E DMs on this hub; see `Dms`. Publish the DH key first. */
+  /** E2E DMs on this hub; see `Dms`. */
   dms(opts: DmsOptions = {}): Dms {
-    return new Dms(this, { store: this.dhPins as DmsOptions["store"], ...opts });
+    return new Dms(this, { devices: this.devices(), ...opts });
   }
 
   // ---- events ----

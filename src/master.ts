@@ -1,4 +1,4 @@
-import { ed25519, x25519 } from "@noble/curves/ed25519.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { bytesToHex, seedBytes, utf8 } from "./bytes.js";
@@ -27,14 +27,11 @@ export function masterPublicKey(entropy: string | Uint8Array): string {
 
 /** An Identity that signs as the master. Use it only where the master signs (envelopes), never to log in as a device. */
 export function masterIdentity(entropy: string | Uint8Array): Identity {
-  return identityFromSeed(masterSeedFromEntropy(entropy));
+  const { publicKey, sign } = identityFromSeed(masterSeedFromEntropy(entropy));
+  return { publicKey, sign };
 }
 
-/**
- * The X25519 DH scalar of a seed (SHA-512, clamped): what `identityFromSeed`
- * uses for DMs and voice. For the canonical identity this is what the
- * pairing flow hands to a new device, wrapped.
- */
+/** The X25519 scalar of an Ed25519 seed (SHA-512, clamped): what an ECIES-wrapped secret is opened with. */
 export function dhScalarFromSeed(seed: string | Uint8Array): Uint8Array {
   const scalar = sha512(seedBytes(seed)).slice(0, 32);
   scalar[0]! &= 248;
@@ -43,10 +40,6 @@ export function dhScalarFromSeed(seed: string | Uint8Array): Uint8Array {
   return scalar;
 }
 
-/** The X25519 public key for a DH scalar, lowercase hex. */
-export function dhPublicKeyOf(scalar: Uint8Array): string {
-  return bytesToHex(x25519.getPublicKey(scalar));
-}
 
 /**
  * The AES-256-GCM key the hub-synced prefs blob is encrypted under, from the

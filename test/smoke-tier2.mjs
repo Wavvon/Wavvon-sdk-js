@@ -7,7 +7,6 @@
 
 import { randomBytes } from "node:crypto";
 import {
-  Dms,
   HubError,
   PrefsBlobSync,
   WavvonClient,
@@ -19,7 +18,6 @@ import {
   createPairingOffer,
   derivePrefsBlobKey,
   deviceIdentity,
-  dhScalarFromSeed,
   ensureHomeHubDesignation,
   ensureSelfDeviceCert,
   generateSubkeySeed,
@@ -32,7 +30,6 @@ import {
   ok,
   parsePairingCode,
   postDeviceRevocation,
-  publishDhKey,
   resolvePrefsTargets,
   securityLevelOf,
   solveSecurityLevel,
@@ -150,7 +147,7 @@ await step("3b listDeviceCerts shows it", async () => {
 // to A's user row (the legacy-upgrade path a paired device relies on).
 await step("3c login presenting the self cert", async () => {
   must(selfCert, "no self cert");
-  A = client({ identity: deviceIdentity({ seed: seedA, subkeyCert: selfCert, dhScalar: dhScalarFromSeed(seedA) }) });
+  A = client({ identity: deviceIdentity({ seed: seedA, subkeyCert: selfCert }) });
   const s = await A.login();
   must(s.canonicalPubkey === pubA, `canonical ${s.canonicalPubkey}, expected A's key ${pubA}`);
   return "canonical stays A's key";
@@ -172,21 +169,21 @@ await step("4a pairing flow", async () => {
   const poll = { ...http, intervalMs: 500, timeoutMs: 30_000 };
   const existing = (async () => {
     const claim = await awaitPairingClaim(host, poll);
-    await approvePairing(host, seedA, claim, { ...http, blobKey: derivePrefsBlobKey(masterSeedFromEntropy(seedA)) });
+    const history = [{ conv_id: "smoke", message_id: "m1", sender: pubA, created_at: 1, content: "carried over" }];
+    await approvePairing(host, seedA, claim, { ...http, blobKey: derivePrefsBlobKey(masterSeedFromEntropy(seedA)), history });
     return claim;
   })();
   const claimed = await claimPairing(offer, "smoke device D", { ...http, subkeySeed: generateSubkeySeed() });
   const [claim, done] = await Promise.all([existing, awaitPairingComplete(claimed, poll)]);
   must(claim.fingerprint === claimed.fingerprint, "fingerprints differ");
-  must(done.dhScalar, "no DH scalar handed over");
-  must(done.dhScalar === Buffer.from(dhScalarFromSeed(seedA)).toString("hex"), "DH scalar is not A's");
+  must(done.history?.[0]?.content === "carried over", `history: ${JSON.stringify(done.history)} ${done.historyError?.message ?? ""}`);
   must(done.blobKey, "no blob key handed over");
   paired = done;
   return `fingerprint ${claim.fingerprint}`;
 });
 await step("4b paired device login", async () => {
   must(paired, "no paired device");
-  const identity = deviceIdentity({ seed: paired.subkeySeed, subkeyCert: paired.cert, dhScalar: paired.dhScalar });
+  const identity = deviceIdentity({ seed: paired.subkeySeed, subkeyCert: paired.cert });
   D = client({ identity });
   const s = await D.login();
   must(s.canonicalPubkey === pubA, `canonical ${s.canonicalPubkey}; A's key ${pubA}, master ${masterA}`);
@@ -239,13 +236,16 @@ await sleep(300);
 const seedB = hex();
 const B = client({ seed: seedB });
 const pubB = identityFromSeed(seedB).publicKey;
-const dmsA = new Dms(A);
-const dmsB = new Dms(B);
+const dmsA = A.dms();
+const dmsB = B.dms();
 let conv;
-await step("7a publish DH keys", async () => {
+await step("7a publish device keys (the paired device's too)", async () => {
   await B.login();
-  await publishDhKey(A);
-  await publishDhKey(B);
+  await A.devices().start();
+  await B.devices().start();
+  if (D) await D.devices().start();
+  const own = await A.devices().list(masterA, { fresh: true });
+  must(own.devices.length === (D ? 2 : 1), `A's account lists ${own.devices.length} devices`);
 });
 await step("7b A -> B, 3 ratchet messages", async () => {
   conv = await dmsA.createConversation(pubB);
@@ -266,19 +266,18 @@ await step("7c B replies, A reads", async () => {
   must(texts.filter((t) => t.startsWith("ERR")).length === 0, `A read ${JSON.stringify(texts)}`);
 });
 await sleep(300);
-// The paired device shares A's account and DH key but not A's ratchet store.
-// A fresh conversation with C is the case it must handle on its own.
+// The paired device shares A's account but has its own device key and sessions.
 const seedC = hex();
 const C = client({ seed: seedC });
 const pubC = identityFromSeed(seedC).publicKey;
-const dmsC = new Dms(C);
+const dmsC = C.dms();
 let dmsD;
 let convDC;
 await step("7d C writes to A's account, the paired device reads", async () => {
   must(D, "no paired device client");
-  dmsD = new Dms(D);
+  dmsD = D.dms();
   await C.login();
-  await publishDhKey(C);
+  await C.devices().start();
   convDC = await dmsC.createConversation(pubA);
   await dmsC.sendText(convDC.id, "hi paired device");
   const got = await dmsD.messages(convDC.id);
@@ -294,10 +293,13 @@ await step("7e paired device replies as the master, C reads", async () => {
   must(got.length === 1 && got[0].sender === pubA, `C saw ${JSON.stringify(got.map((m) => m.sender))}`);
   must(texts[0] === "from the paired device", `C read ${JSON.stringify(texts)}`);
 });
-await step("7f paired device reads the A<->B conversation (informational)", async () => {
-  must(D, "no paired device client");
-  const got = await new Dms(D).messages(conv.id);
+await step("7f paired device reads the A<->B conversation, A's own messages included", async () => {
+  must(dmsD, "no paired device client");
+  const got = await dmsD.messages(conv.id);
   const summary = got.map((m) => `${m.sender === pubA ? "A" : "B"}:${m.content?.content ?? `ERR(${m.error?.kind ?? m.error?.message})`}`);
+  must(got.length === 4 && got.every((m) => m.content), JSON.stringify(summary));
+  const fromA = (await dmsA.messages(convDC.id)).map((m) => m.content?.content ?? `ERR(${m.error?.kind})`);
+  must(fromA.includes("from the paired device"), `A read its paired device's message as ${JSON.stringify(fromA)}`);
   return JSON.stringify(summary);
 });
 await sleep(500);

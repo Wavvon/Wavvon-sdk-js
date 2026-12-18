@@ -1,5 +1,6 @@
-import { ed25519, x25519 } from "@noble/curves/ed25519.js";
-import { sha512 } from "@noble/hashes/sha2.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, u64le, utf8 } from "./bytes.js";
 import { AuthSchemeError, HubError } from "./errors.js";
 import { fetchWithRetry, isTransientStatus, type RetryOptions } from "./retry.js";
@@ -24,10 +25,12 @@ export interface Identity {
   /** Ed25519 public key, lowercase hex. */
   readonly publicKey: string;
   sign(message: Uint8Array): Uint8Array;
-  /** X25519 public key derived from the seed, lowercase hex. Needed for voice. */
-  readonly dhPublicKey?: string;
-  /** X25519 shared secret with a peer's DH public key. Needed for voice. */
-  dh?(peerDhPublicKey: Uint8Array): Uint8Array;
+  /**
+   * Present when this identity holds the phrase (`identityFromSeed`): the
+   * master derived from it, which signs the self-cert, the home hub list and
+   * the retirement or revocation of another device. A paired device has none.
+   */
+  readonly master?: { readonly publicKey: string; sign(message: Uint8Array): Uint8Array };
   /**
    * Present for a paired device: `publicKey` is then the device subkey and
    * this cert, signed by the master, lets the hub resolve it to the shared
@@ -44,17 +47,14 @@ export interface Identity {
 export function identityFromSeed(seed: string | Uint8Array): Identity {
   const secret = typeof seed === "string" ? hexToBytes(seed.trim()) : Uint8Array.from(seed);
   if (secret.length !== 32) throw new TypeError("an Ed25519 seed is 32 bytes");
-  const publicKey = bytesToHex(ed25519.getPublicKey(secret));
-  // SHA-512(seed)[0..32], clamped: the scalar every Wavvon client derives.
-  const scalar = sha512(secret).slice(0, 32);
-  scalar[0]! &= 248;
-  scalar[31]! &= 127;
-  scalar[31]! |= 64;
+  const masterSecret = hkdf(sha256, secret, new Uint8Array(32), utf8("wavvon/master/v1"), 32);
   return {
-    publicKey,
+    publicKey: bytesToHex(ed25519.getPublicKey(secret)),
     sign: (message) => ed25519.sign(message, secret),
-    dhPublicKey: bytesToHex(x25519.getPublicKey(scalar)),
-    dh: (peer) => x25519.getSharedSecret(scalar, peer),
+    master: {
+      publicKey: bytesToHex(ed25519.getPublicKey(masterSecret)),
+      sign: (message) => ed25519.sign(message, masterSecret),
+    },
   };
 }
 
@@ -86,13 +86,6 @@ export interface DeviceIdentityOptions {
   seed: string | Uint8Array;
   /** The cert the master signed for this device's subkey. */
   subkeyCert: SubkeyCert;
-  /**
-   * The 32-byte X25519 DH secret scalar, hex or bytes. A paired device's DH
-   * key is not derived from its own seed: it is the master's, which the
-   * pairing flow hands over wrapped. Unwrap it and pass it here; omit it and
-   * the identity has no DH key (no voice).
-   */
-  dhScalar?: string | Uint8Array;
 }
 
 /**
@@ -112,15 +105,7 @@ export function deviceIdentity(opts: DeviceIdentityOptions): Identity {
     valid = false;
   }
   if (!valid) throw new TypeError("the subkey cert's master signature does not verify");
-  const out: Identity = { publicKey: base.publicKey, sign: base.sign, subkeyCert: cert };
-  if (opts.dhScalar === undefined) return out;
-  const scalar = typeof opts.dhScalar === "string" ? hexToBytes(opts.dhScalar.trim()) : Uint8Array.from(opts.dhScalar);
-  if (scalar.length !== 32) throw new TypeError("an X25519 scalar is 32 bytes");
-  return {
-    ...out,
-    dhPublicKey: bytesToHex(x25519.getPublicKey(scalar)),
-    dh: (peer) => x25519.getSharedSecret(scalar, peer),
-  };
+  return { publicKey: base.publicKey, sign: base.sign, subkeyCert: cert };
 }
 
 /**

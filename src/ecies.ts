@@ -54,10 +54,3 @@ export function unwrapBlobKey(wrappedHex: string, recipientSeed: string | Uint8A
   return gcm(key, nonce).decrypt(bytes.slice(44));
 }
 
-/**
- * The paired device's side of `wrapped_dh_seed_hex`: the canonical identity's
- * X25519 DH scalar, hex, ready for `deviceIdentity({ dhScalar })`.
- */
-export function unwrapDhScalar(wrappedHex: string, deviceSeed: string | Uint8Array): string {
-  return bytesToHex(unwrapBlobKey(wrappedHex, deviceSeed));
-}

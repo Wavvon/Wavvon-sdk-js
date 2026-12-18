@@ -65,34 +65,44 @@ export class WebhookVerificationError extends WavvonError {
   override name = "WebhookVerificationError";
 }
 
-/** The peer has published no DH key on this hub: nothing can be wrapped to it. */
-export class RecipientHasNoKeyError extends WavvonError {
-  override name = "RecipientHasNoKeyError";
+/** The peer has no live device record: there is no device a message could be sealed to. */
+export class RecipientHasNoDevicesError extends WavvonError {
+  override name = "RecipientHasNoDevicesError";
   constructor(readonly pubkey: string) {
-    super(`${pubkey} has published no DH key on this hub`);
+    super(`${pubkey} has no device that can receive encrypted messages`);
   }
 }
 
 /**
- * The hub holds a DH key for `pubkey` that differs from the one pinned on
- * first use. It is not used; `acceptDhKey` re-pins once the program decides to.
+ * The devices served for `pubkey` belong to a different master than the one
+ * pinned on first use. Nothing is encrypted to it and nothing it sends is read
+ * until the program calls `acceptMaster`.
  */
-export class DhKeyChangedError extends WavvonError {
-  override name = "DhKeyChangedError";
+export class MasterChangedError extends WavvonError {
+  override name = "MasterChangedError";
   constructor(
     readonly pubkey: string,
     readonly pinned: string,
     readonly fetched: string,
   ) {
-    super(`the DH key of ${pubkey} changed since it was pinned`);
+    super(`the identity behind ${pubkey} changed since it was pinned`);
   }
 }
 
-/** The hub served a DH key record that `pubkey` did not sign. Never read as "no key". */
-export class DhKeyUnsignedError extends WavvonError {
-  override name = "DhKeyUnsignedError";
-  constructor(readonly pubkey: string) {
-    super(`the DH key record of ${pubkey} is not signed by it`);
+/**
+ * This device was unlinked: its home hubs detached it after it went unused for
+ * longer than its idle setting, or it was retired. Its DM key is deleted. A
+ * paired device (`mustRelink`) has to be linked again; an install that holds
+ * the phrase gets a fresh device on its next publication.
+ */
+export class DeviceDetachedError extends WavvonError {
+  override name = "DeviceDetachedError";
+  constructor(
+    readonly deviceId: string,
+    readonly mustRelink: boolean,
+    readonly idleDays?: number,
+  ) {
+    super(idleDays ? `this device was unlinked after ${idleDays} days without use` : "this device was unlinked");
   }
 }
 
@@ -118,7 +128,11 @@ export class VoiceError extends WavvonError {
 
 export type DmErrorKind =
   | "not_signed_by_sender"
-  | "own_message"
+  | "not_for_this_device"
+  | "unknown_device"
+  | "device_blocked"
+  | "master_changed"
+  | "devices_changed"
   | "malformed"
   | "decryption_failed"
   | "no_session"

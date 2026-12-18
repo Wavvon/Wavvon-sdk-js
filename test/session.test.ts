@@ -38,14 +38,11 @@ function makeCert(over: Partial<SubkeyCert> = {}): SubkeyCert {
 }
 
 describe("deviceIdentity", () => {
-  it("signs as the subkey, presents the cert and takes the DH key from the scalar", () => {
-    const dh = "07".repeat(32);
-    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert(), dhScalar: dh });
+  it("signs as the subkey and presents the cert", () => {
+    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert() });
     expect(id.publicKey).toBe(identityFromSeed(deviceSeed).publicKey);
     expect(id.subkeyCert?.device_label).toBe("phone");
-    expect(id.dhPublicKey).not.toBe(identityFromSeed(deviceSeed).dhPublicKey);
-    expect(id.dh!(hexToBytes(identityFromSeed(masterSeed).dhPublicKey!))).toHaveLength(32);
-    expect(deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert() }).dh).toBeUndefined();
+    expect(id.master).toBeUndefined();
   });
 
   it("refuses a cert for another device or with a bad master signature", () => {

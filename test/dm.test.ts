@@ -375,6 +375,73 @@ describe("Dms", () => {
         void hub;
       });
 
+      describe("linked after the conversation started", () => {
+        async function people(bobStarts: boolean) {
+          const hub = fakeHub([], new Map([[sub.publicKey, account.publicKey]]));
+          const laptop = party(hub, account);
+          const bob = party(hub, B);
+          await bob.client.publishDhKey();
+          await laptop.client.publishDhKey();
+          if (bobStarts) await bob.dms.createConversation(account.publicKey);
+          else await laptop.dms.createConversation(B.publicKey);
+          const first = bobStarts ? bob : laptop;
+          const second = bobStarts ? laptop : bob;
+          await first.dms.sendText("c1", "hello");
+          await second.dms.messages("c1");
+          await second.dms.sendText("c1", "hi back");
+          await first.dms.messages("c1");
+          await first.dms.sendText("c1", "how are you");
+          await second.dms.messages("c1");
+          // Linked now: a store of its own, the same static DH key.
+          const phone = party(hub, deviceIdentity({ seed: "1b".repeat(32), subkeyCert: mkCert(entropy), dhScalar: scalarOf(entropy) }));
+          return { hub, laptop, bob, phone };
+        }
+
+        const text = async (p: { dms: Dms }, id: string) =>
+          (await p.dms.messages("c1")).find((m) => m.id === id)?.content?.content;
+        const last = (hub: ReturnType<typeof fakeHub>) => hub.messages[hub.messages.length - 1]!.id;
+
+        for (const bobStarts of [false, true]) {
+          it(`reads both ways from the new device, then from the old one again (${bobStarts ? "peer" : "we"} started)`, async () => {
+            const { hub, laptop, bob, phone } = await people(bobStarts);
+            await phone.dms.messages("c1");
+            await phone.dms.sendText("c1", "from the phone");
+            expect(await text(bob, last(hub))).toBe("from the phone");
+            await bob.dms.sendText("c1", "to the phone");
+            expect(await text(phone, last(hub))).toBe("to the phone");
+            await phone.dms.sendText("c1", "phone again");
+            expect(await text(bob, last(hub))).toBe("phone again");
+
+            await laptop.dms.messages("c1");
+            await laptop.dms.sendText("c1", "from the laptop");
+            expect(await text(bob, last(hub))).toBe("from the laptop");
+            await bob.dms.sendText("c1", "to the laptop");
+            expect(await text(laptop, last(hub))).toBe("to the laptop");
+          });
+        }
+
+        it("keeps working after the peer reads the whole history again from its store", async () => {
+          const { hub, bob, phone } = await people(false);
+          await phone.dms.sendText("c1", "from the phone");
+          await bob.dms.messages("c1");
+          // A restart: the in-memory plaintext cache is gone, the store is not.
+          const again = party(hub, B, new Map(bob.store));
+          await again.dms.messages("c1");
+          await again.dms.sendText("c1", "to the phone");
+          expect(await text(phone, last(hub))).toBe("to the phone");
+        });
+
+        it("does not let the first message displace a session kept from before dr-alt existed", async () => {
+          const { hub, laptop, bob } = await people(false);
+          const legacy = new Map(bob.store);
+          legacy.delete("dr-alt/c1");
+          const again = party(hub, B, legacy);
+          await again.dms.messages("c1");
+          await again.dms.sendText("c1", "still on the old session");
+          expect(await text(laptop, last(hub))).toBe("still on the old session");
+        });
+      });
+
       it("still requires the cert to be signed by its master and the envelope by its subkey", async () => {
         const { hub, bob } = await setup();
         const env = hub.messages[0]!.encrypted_envelope as { signer_cert: { signature: string }; signature_hex: string };

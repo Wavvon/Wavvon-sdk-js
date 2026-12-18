@@ -33,7 +33,8 @@ GitHub Actions workflow files: explain choices in the commit message.
      token admission; `rotation.ts` hub key rotation endorsements; `retry.ts` backoff; `client.ts`
      `WavvonClient` (openapi-fetch with a custom fetch that adds the bearer,
      retries and re-authenticates on 401), capabilities, app registration,
-     polling; `pager.ts`; `events.ts` the WebSocket stream and frame types;
+     polling, `socketUrl()` for a socket opened elsewhere; `pager.ts`; `media.ts`
+     the public media URLs; `events.ts` the WebSocket stream and frame types;
      `webhooks.ts` dispatch and outgoing-webhook verification, reply types and
      the Request -> Response handler; `directory.ts` signed listings for a
      Wavvon directory (the same bytes the Wavvon clients build); `dh.ts` the

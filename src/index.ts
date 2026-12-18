@@ -81,6 +81,7 @@ export {
 } from "./identityWire.js";
 export type { HubCallOptions, HubTarget } from "./hubHttp.js";
 export { hubInfo, publicClient } from "./publicClient.js";
+export { hubLandingImageUrl, stickerUrl, uploadUrl } from "./media.js";
 export {
   ensureSelfDeviceCert,
   listDeviceCerts,

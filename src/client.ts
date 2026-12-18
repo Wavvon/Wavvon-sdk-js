@@ -413,25 +413,33 @@ export class WavvonClient {
 
   // ---- events ----
 
+  /**
+   * The hub WebSocket URL `connect()` opens: a single-use ticket when the hub
+   * offers `ws.ticket`, else the session token. For a program that hands the
+   * socket to another context and keeps the session here. A ticket is good for
+   * one connection: ask again for each.
+   */
+  async socketUrl(): Promise<string> {
+    const { token } = await this.currentSession();
+    const base = `${this.hubUrl.replace(/^http/, "ws")}/ws`;
+    // A single-use ticket keeps the session token out of URLs, and so out of
+    // proxy logs. An older hub only takes the token, and a ticket request that
+    // fails falls back to it: the socket then answers 401 and the stream
+    // re-authenticates as before.
+    if (await this.hasCapability("ws.ticket")) {
+      const { data } = await this.rest.POST("/ws/ticket");
+      if (data) return `${base}?ticket=${encodeURIComponent(data.ticket)}`;
+    }
+    return `${base}?token=${encodeURIComponent(token)}`;
+  }
+
   /** Opens the hub WebSocket. Reconnects, re-authenticates and resumes on its own. */
   connect(opts: EventStreamOptions = {}): EventStream {
     const WS = this.opts.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
     if (!WS) throw new TypeError("no global WebSocket here (Node < 22?); pass the `ws` package as options.WebSocket");
     return new EventStream(
       {
-        url: async () => {
-          const { token } = await this.currentSession();
-          const base = `${this.hubUrl.replace(/^http/, "ws")}/ws`;
-          // A single-use ticket keeps the session token out of URLs, and so
-          // out of proxy logs. An older hub only takes the token, and a ticket
-          // request that fails falls back to it: the socket then answers 401
-          // and the stream re-authenticates as before.
-          if (await this.hasCapability("ws.ticket")) {
-            const { data } = await this.rest.POST("/ws/ticket");
-            if (data) return `${base}?ticket=${encodeURIComponent(data.ticket)}`;
-          }
-          return `${base}?token=${encodeURIComponent(token)}`;
-        },
+        url: () => this.socketUrl(),
         reauthenticate: async () => {
           await this.relogin(this._session?.token);
         },

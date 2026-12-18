@@ -343,6 +343,15 @@ export class Dms {
     if (!session) {
       const their = await peerDhKey(this.keyClient, this.store, peer);
       session = drInitiator(this.dh(), their, c.id);
+    } else {
+      // The session no longer needs the key, but the pin still decides whether
+      // anything may be sent: a changed key refuses here as on the first send.
+      // A key that is gone is not a change; the session goes on.
+      try {
+        await peerDhKey(this.keyClient, this.store, peer);
+      } catch (e) {
+        if (!(e instanceof RecipientHasNoKeyError)) throw e;
+      }
     }
     const id = this.client.identity;
     if (id.publicKey !== me && !id.subkeyCert) {

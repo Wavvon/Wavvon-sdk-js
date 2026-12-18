@@ -197,6 +197,27 @@ describe("Dms", () => {
     await expect(alice.dms.sendText("c1", "second")).resolves.toBeDefined();
   });
 
+  it("refuses a changed DH key on a conversation that already has a session", async () => {
+    const { hub, alice } = await twoParties();
+    await alice.dms.sendText("c1", "first");
+    expect(alice.store.has("dr/c1")).toBe(true);
+    const other = identityFromSeed("0c".repeat(32));
+    const dh = other.dhPublicKey!;
+    hub.dhKeys.set(B.publicKey, { dh_pubkey_hex: dh, signature_hex: bytesToHexForTest(B.sign(dhBytes(B.publicKey, dh))) });
+    await expect(alice.dms.sendText("c1", "second")).rejects.toBeInstanceOf(DhKeyChangedError);
+    expect(hub.posted).toHaveLength(1);
+    await alice.dms.acceptDhKey(B.publicKey);
+    await expect(alice.dms.sendText("c1", "second")).resolves.toBeDefined();
+    expect(hub.posted).toHaveLength(2);
+  });
+
+  it("keeps sending on its session when the peer's key record is gone", async () => {
+    const { hub, alice } = await twoParties();
+    await alice.dms.sendText("c1", "first");
+    hub.dhKeys.delete(B.publicKey);
+    await expect(alice.dms.sendText("c1", "second")).resolves.toBeDefined();
+  });
+
   it("rejects an envelope the named sender did not sign, without touching the ratchet", async () => {
     const { hub, alice, bob } = await twoParties();
     await alice.dms.sendText("c1", "x");

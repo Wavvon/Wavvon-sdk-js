@@ -277,7 +277,9 @@ export class Dms {
 
   /**
    * Seals the message once and wraps its key for every live device of the
-   * peer and of this program's other devices, then sends. A `devices_changed`
+   * peer and of this program's other devices, then sends, naming the blocked
+   * devices (a known device id whose key changed) as left out so the hub
+   * accepts the send without a slot for them. A `devices_changed`
    * answer refreshes the lists and seals again. Throws
    * `RecipientHasNoDevicesError`, `MasterChangedError` or a hub error rather
    * than ever sending in the clear.
@@ -297,14 +299,14 @@ export class Dms {
     for (let attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
       const mine = await this.devices.list(this.devices.ownMaster, { fresh });
       const theirs = await this.devices.list(peer, { fresh });
-      const envelope = await this.locked(() => this.seal(c.id, me, messageId, message, mine, theirs, peer));
+      const { envelope, leftOut } = await this.locked(() => this.seal(c.id, me, messageId, message, mine, theirs, peer));
       envelope.signer_cert = cert;
       envelope.signature_hex = bytesToHex(
         id.sign(dmV3SigningBytes(envelope.conv_id, envelope.message_id, envelope.sender_device_id, envelope.body_nonce_hex, envelope.body_ct_hex, envelope.slots)),
       );
       const res = await this.client.rest.POST("/conversations/{conversation_id}/messages", {
         params: { path: { conversation_id: conv } },
-        body: { encrypted_envelope: envelope } as never,
+        body: { encrypted_envelope: envelope, left_out_devices: leftOut } as never,
         parseAs: "text",
       });
       if (res.response.status === 409) {
@@ -349,12 +351,14 @@ export class Dms {
     mine: DeviceList,
     theirs: DeviceList,
     peer: string,
-  ): Promise<DmEnvelopeV3> {
+  ): Promise<{ envelope: DmEnvelopeV3; leftOut: string[] }> {
     const own = await this.devices.ownKey();
     const secret = await this.devices.ownSecret();
     const peerTargets = theirs.devices.filter((d) => !d.blocked);
     if (!peerTargets.length) throw new RecipientHasNoDevicesError(peer);
-    const targets = [...peerTargets, ...mine.devices.filter((d) => !d.blocked && d.record.device_id !== own.deviceId)];
+    const ownOthers = mine.devices.filter((d) => d.record.device_id !== own.deviceId);
+    const targets = [...peerTargets, ...ownOthers.filter((d) => !d.blocked)];
+    const leftOut = [...theirs.devices, ...ownOthers].filter((d) => d.blocked).map((d) => d.record.device_id);
     const key = generateMessageKey();
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const body = dmV3BodySeal(key, nonce, conv, messageId, encodeDmPlaintext(message));
@@ -376,7 +380,7 @@ export class Dms {
         key_ct_hex: bytesToHex(dmV3SlotSeal(step.messageKey, key)),
       });
     }
-    return {
+    const envelope: DmEnvelopeV3 = {
       v: 3,
       conv_id: conv,
       message_id: messageId,
@@ -387,6 +391,7 @@ export class Dms {
       slots,
       signature_hex: "",
     };
+    return { envelope, leftOut };
   }
 
   /** Sessions of the shared-key model are deleted: they can never be read again. */

@@ -8,6 +8,7 @@ function fakeHub(capabilities: string[]) {
   let tokens = 0;
   let valid = "";
   let flaky = 0;
+  let ticketStatus = 0;
   const log: string[] = [];
   const bodies: Record<string, unknown> = {};
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -21,6 +22,7 @@ function fakeHub(capabilities: string[]) {
       return Response.json({ token: valid, scope: "member", canonical_pubkey: "me" });
     }
     if (req.headers.get("authorization") !== `Bearer ${valid}`) return new Response("expired", { status: 401 });
+    if (path === "/ws/ticket" && ticketStatus) return new Response("down", { status: ticketStatus });
     if (path === "/ws/ticket") return Response.json({ ticket: "k 1", expires_in: 30 });
     if (path === "/channels" && flaky-- > 0) return new Response(null, { status: 429 });
     if (path === "/me/app/commands") return new Response(null, { status: 200 });
@@ -46,6 +48,7 @@ function fakeHub(capabilities: string[]) {
     bodies,
     revoke: () => (valid = "revoked"),
     flake: (n: number) => (flaky = n),
+    failTickets: (status: number) => (ticketStatus = status),
   };
 }
 
@@ -57,6 +60,17 @@ describe("WavvonClient", () => {
     expect(await ticketed.socketUrl()).toBe("ws://hub/ws?ticket=k%201");
     const older = new WavvonClient({ hubUrl: "http://hub", seed, fetch: fakeHub([]).fetchImpl, retry: fast });
     expect(await older.socketUrl()).toBe("ws://hub/ws?token=t1");
+  });
+
+  it("never falls back to the token when a hub that offers tickets fails the ticket request", async () => {
+    for (const status of [503, 404]) {
+      const hub = fakeHub(["ws.ticket"]);
+      hub.failTickets(status);
+      const client = new WavvonClient({ hubUrl: "http://hub", seed, fetch: hub.fetchImpl, retry: fast });
+      await expect(client.socketUrl()).rejects.toThrow();
+      hub.failTickets(0);
+      expect(await client.socketUrl()).toBe("ws://hub/ws?ticket=k%201");
+    }
   });
 
   it("adds the bearer, re-authenticates once on 401 and retries the call", async () => {

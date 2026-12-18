@@ -3,7 +3,7 @@
 Guidance for working in this repo: `@wavvon/sdk`, the TypeScript SDK for
 programs (bots and apps) that talk to a Wavvon hub. The design is
 [sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md); this is
-its tier 1. Hub code lives in
+its tier 1 plus the tier-2 identity layer (devices, pairing, recovery, backup, home hubs). Hub code lives in
 [Wavvon-server](https://github.com/Wavvon/Wavvon-server), the REST spec and
 protocol docs in [Wavvon-docs](https://github.com/Wavvon/Wavvon-docs).
 
@@ -28,16 +28,23 @@ GitHub Actions workflow files: explain choices in the commit message.
    edits. The spec is used as-is: a gap in it is fixed in Wavvon-docs, not
    patched here. Never edit the generated file by hand.
 2. **Hand-written core** - `src/`:
-   - `auth.ts` challenge rules and login; `retry.ts` backoff; `client.ts`
+   - `auth.ts` challenge rules, login, device identity (subkey cert), verify
+     extensions; `pow.ts` the security-level solver; `farm.ts` farm auth url and
+     token admission; `rotation.ts` hub key rotation endorsements; `retry.ts` backoff; `client.ts`
      `WavvonClient` (openapi-fetch with a custom fetch that adds the bearer,
      retries and re-authenticates on 401), capabilities, app registration,
-     polling; `pager.ts`; `events.ts` the WebSocket stream and frame types;
+     polling, `socketUrl()` for a socket opened elsewhere; `pager.ts`; `media.ts`
+     the public media URLs; `events.ts` the WebSocket stream and frame types;
      `webhooks.ts` dispatch and outgoing-webhook verification, reply types and
      the Request -> Response handler; `directory.ts` signed listings for a
      Wavvon directory (the same bytes the Wavvon clients build); `dh.ts` the
-     DH key record, publish and the pin store; `voice.ts` the voice room
-     (sdk-voice.md: crypto, keys, pacing, events), `voiceTransport.ts` its
-     only WebRTC code (werift, an optional peer dependency loaded on join).
+     DH key record, publish (under a caller-chosen key) and the pin store; `dm.ts`/`dmCrypto.ts` E2E DMs (sdk-dm.md); `voice.ts` the voice room
+     (sdk-voice.md: crypto, keys, pacing, events), `voiceTransport.ts` the transport
+     types, with `voiceTransportBrowser.ts` (native RTCPeerConnection) and
+     `voiceTransportWerift.ts` (Node, optional peer dependency loaded on join
+     through a variable specifier so no bundler pulls it; `test/voiceBundle.test.ts`
+     guards that), `voiceTransportSelect.ts`; `voiceOps.ts` the floor, pins and kick REST calls; `streamRtc.ts` screen shares through the hub and `cameraMesh.ts` peer-to-peer cameras (browser only, both on `rtcSignal.ts`); `voiceSealer.ts` the worker-safe frame sealer (entry `@wavvon/sdk/voice-sealer`, Uint8Array only, guarded by `test/voiceBundle.test.ts`).
+   - Tier 2 identity: `master.ts` master seed / DH scalar / prefs key, `identityWire.ts` cert, revocation, pairing and recovery bytes, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert REST, `recovery.ts` recovery REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages, `homeHub.ts` the home-hub designation, `prefsBlob.ts` the encrypted prefs blob and `PrefsBlobSync` (pull/push protocol, no app state). Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating). The one exception is `registerDeviceCert`/`ensureSelfDeviceCert`: the hub requires the session of the very key the cert names, so they take a logged-in `WavvonClient`, not a URL. Vectors: `test/identityVectors.test.ts`.
 3. **Conformance** - `test/conformance.test.ts` reads Wavvon-server
    `crates/identity/wire-vectors.json` (default path `../../server/...`, or
    `WAVVON_WIRE_VECTORS`). Strings starting with `@` refer to `fixtures`. It
@@ -66,7 +73,11 @@ GitHub Actions workflow files: explain choices in the commit message.
 - **Never send the seed** or any private key anywhere. Never invent a wire
   format: signed bytes come from wire-format.md and the vectors; a new one is
   a server-side change first. Never model a bot as an account or send
-  `is_bot`. Tier 1 is community-axis only (no DMs E2E, pairing, home hub).
+  `is_bot`. The identity layer builds and verifies the
+  master-signed envelopes (`identityWire.ts`, `pairing.ts`); a device identity
+  *presents* a subkey cert, and `Dms` is pointed at the hub the
+  program chooses. E2E DMs (`dm.ts`, `dmCrypto.ts`) never fall back to
+  plaintext: that is the explicit `sendPlaintext`.
 
 Code is authoritative over docs. When they disagree, follow the hub code and
 report the doc bug to Wavvon-docs.
@@ -105,6 +116,15 @@ other SDKs: keep every event that arrives while waiting for
 `voice_rtc_answer` (a dropped `voice_key_received` leaves that speaker
 unreadable), and send the offer only after ICE gathering is complete (the
 hub takes no trickle).
+
+`test/smoke-tier2.mjs` (`npm run smoke:tier2`, after `npm run build`) drives the
+tier-2 identity layer against a running hub that is not invite-only (or give
+`WAVVON_SMOKE_INVITE`): session adoption, proof of work, self device cert and
+revocation, pairing, home hub, prefs blob sync, ratchet DMs between three
+identities including a paired device whose canonical key is not its master, and
+the typed socket frames. It uses fresh random identities and spaces its
+requests under the hub's per-IP limiter. Step 7f is informational: a paired
+device cannot read the other device's own messages (`own_message`).
 
 ## Git
 

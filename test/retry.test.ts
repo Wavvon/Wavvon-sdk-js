@@ -27,6 +27,15 @@ describe("retry", () => {
     expect(seen).toEqual([429, 503]);
   });
 
+  it("keeps what the hub said last when the budget runs out, and on a write", async () => {
+    const said = '{"error":"slowmode","retry_after_secs":42}';
+    const gone = await fetchWithRetry(async () => new Response(said, { status: 429 }), { maxAttempts: 2 }, noSleep).catch((e) => e);
+    expect(gone).toBeInstanceOf(HubUnavailableError);
+    expect([gone.lastStatus, gone.lastBody]).toEqual([429, said]);
+    const write = await fetchWithRetry(async () => new Response("full", { status: 503 }), {}, noSleep, { idempotent: false }).catch((e) => e);
+    expect([write.lastStatus, write.lastBody]).toEqual([503, "full"]);
+  });
+
   it("retries network errors", async () => {
     let n = 0;
     const res = await fetchWithRetry(
@@ -80,5 +89,32 @@ describe("retry", () => {
     const res = await fetchWithRetry(async () => (calls++, new Response(null, { status: 403 })), {}, noSleep);
     expect(res.status).toBe(403);
     expect(calls).toBe(1);
+  });
+
+  it("does not repeat a write after a 5xx: it may already have happened", async () => {
+    let calls = 0;
+    const p = fetchWithRetry(async () => (calls++, new Response(null, { status: 502 })), {}, noSleep, { idempotent: false });
+    await expect(p).rejects.toBeInstanceOf(HubUnavailableError);
+    await expect(p).rejects.toMatchObject({ lastStatus: 502 });
+    expect(calls).toBe(1);
+  });
+
+  it("does not repeat a write after a timeout", async () => {
+    let calls = 0;
+    const p = fetchWithRetry(async () => { calls++; throw new DOMException("timed out", "TimeoutError"); }, {}, noSleep, { idempotent: false });
+    await expect(p).rejects.toBeInstanceOf(HubUnavailableError);
+    expect(calls).toBe(1);
+  });
+
+  it("repeats a write after a 429: the hub did nothing", async () => {
+    let calls = 0;
+    const res = await fetchWithRetry(
+      async () => (calls++ < 2 ? new Response(null, { status: 429 }) : new Response("ok")),
+      {},
+      noSleep,
+      { idempotent: false },
+    );
+    expect(res.status).toBe(200);
+    expect(calls).toBe(3);
   });
 });

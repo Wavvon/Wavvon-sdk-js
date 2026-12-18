@@ -1,13 +1,20 @@
 import createClient, { type Client } from "openapi-fetch";
-import { acceptDhKey, peerDhKey, publishDhKey, type DhPinStore } from "./dh.js";
-import { authenticate, identityFromSeed, type Identity, type Session } from "./auth.js";
+import { acceptDhKey, peerDhKey, publishDhKey, type DhPinStore, type DhSigner } from "./dh.js";
+import { authenticate, identityFromSeed, type AuthenticateOptions, type Identity, type Session } from "./auth.js";
+import { admitFarmToken, farmAuthUrl } from "./farm.js";
+import { HubIdentityChangedError, rotationAppliesTo, type HubKeyRotation } from "./rotation.js";
 import { HubError, ReplayUnavailableError, UnsupportedByHubError } from "./errors.js";
 import { EventStream, type EventStreamOptions, type HubEvent, type WebSocketCtor } from "./events.js";
 import type { components, paths } from "./generated/schema.js";
-import { fetchWithRetry, type RetryOptions } from "./retry.js";
-import { joinVoice, type Voice } from "./voice.js";
+import { fetchWithRetry, IDEMPOTENT_METHODS, type RetryOptions } from "./retry.js";
 
-export type HubInfo = components["schemas"]["HubInfo"];
+import { joinVoice, type JoinVoiceOptions, type Voice } from "./voice.js";
+import { Dms, type DmsOptions } from "./dm.js";
+
+export type HubInfo = components["schemas"]["HubInfo"] & {
+  /** Present while a key rotation's transition window is open. */
+  rotation?: HubKeyRotation | null;
+};
 type Body<P extends keyof paths, M extends "put"> = paths[P][M] extends {
   requestBody?: { content: { "application/json": infer B } };
 }
@@ -27,6 +34,13 @@ export type AppRegistration = Omit<components["schemas"]["AppRegistration"], "ne
 
 export type SessionState = "signed-out" | "authenticating" | "ready";
 
+/** A grant minted by `mintAllianceVoiceGrant`: the home hub's voucher and the hub that owns the channel. */
+export interface AllianceVoiceGrant {
+  grant: unknown;
+  ownerHubUrl: string;
+  ownerHubPubkey?: string;
+}
+
 export interface WavvonClientOptions {
   hubUrl: string;
   /** A 32-byte Ed25519 seed (hex or bytes), or an Identity you built. Never sent anywhere. */
@@ -34,8 +48,47 @@ export interface WavvonClientOptions {
   identity?: Identity;
   /** Admits the program on an invite_only hub. */
   inviteCode?: string;
+  /**
+   * A session the program already holds (a stored token). The client adopts it
+   * without logging in and re-authenticates with the identity only if the hub
+   * answers 401.
+   */
+  session?: Session;
+  /**
+   * The hub's `/info` `capabilities` as the program already read them (kept
+   * with a stored session, say). Capability checks use them instead of
+   * reading `/info` until the hub announces a change (`hub_updated` on the
+   * stream) or `info(true)` re-reads it.
+   */
+  capabilities?: readonly string[];
+  /**
+   * Fires with every session the client obtains by logging in (not for an
+   * adopted one), so the program can persist the new token.
+   */
+  onSession?: (session: Session) => void;
   /** Certificates presented at every login; see `AuthenticateOptions.certifications`. */
-  certifications?: unknown[];
+  certifications?: AuthenticateOptions["certifications"];
+  /** Proof of work for `/auth/verify`; see `solveSecurityLevel`. */
+  securityNonce?: number;
+  securityLevel?: number;
+  /** Admission-challenge token (`challenge_mode`), presented at login. */
+  challengeToken?: string;
+  /** Alliance voice grant, presented at login; see `AuthenticateOptions.allianceVoiceGrant`. */
+  allianceVoiceGrant?: unknown;
+  /**
+   * Log in at the origin `/info.farm_url` names when it shares the hub's
+   * origin. Default true. A paired device (identity with a subkey cert) always
+   * logs in at the hub itself: the farm cannot resolve a subkey.
+   */
+  authAtFarm?: boolean;
+  /**
+   * The key this hub is stored under. When `/info` presents another key the
+   * client follows it only if the old key endorsed it (`rotation`), and
+   * otherwise throws HubIdentityChangedError instead of talking to a stranger.
+   */
+  hubPublicKey?: string;
+  /** Fires when the hub rotated its key and the endorsement checked out. */
+  onHubKeyRotation?: (oldPubkey: string, newPubkey: string) => void;
   retry?: RetryOptions;
   fetch?: typeof fetch;
   /** Defaults to globalThis.WebSocket (Node >= 22, browsers). */
@@ -43,6 +96,9 @@ export interface WavvonClientOptions {
   /** Pinned peer DH keys (voice). Default: in memory, so pins last as long as the process. */
   dhPins?: DhPinStore;
 }
+
+/** How long a refused login stands for the requests that come after it. */
+const REFUSAL_STANDS_MS = 60_000;
 
 /**
  * A program's connection to one hub: a session that renews itself, the
@@ -54,9 +110,14 @@ export class WavvonClient {
   readonly identity: Identity;
   /** Typed REST client generated from openapi.yaml; bearer, retry and re-auth are built in. */
   readonly rest: Client<paths>;
-  private session: Session | undefined;
+  private _session: Session | undefined;
+  private _hubPublicKey: string | undefined;
   private loggingIn: Promise<Session> | undefined;
+  /** The hub's last definitive no to a fresh login, and when it was. */
+  private refusal: { at: number; error: HubError } | undefined;
   private infoCache: HubInfo | undefined;
+  private capsCache: readonly string[] | undefined;
+  private infoStale = false;
   private _state: SessionState = "signed-out";
   private stateHandlers = new Set<(s: SessionState) => void>();
   private readonly dhPins: DhPinStore;
@@ -67,11 +128,27 @@ export class WavvonClient {
     else if (opts.seed !== undefined) this.identity = identityFromSeed(opts.seed);
     else throw new TypeError("WavvonClient needs a seed or an identity");
     this.dhPins = opts.dhPins ?? new Map<string, string>();
+    this._hubPublicKey = opts.hubPublicKey;
+    this.capsCache = opts.capabilities ? [...opts.capabilities] : undefined;
+    if (opts.session) {
+      this._session = { ...opts.session };
+      this._state = "ready";
+    }
     this.rest = createClient<paths>({ baseUrl: this.hubUrl, fetch: (req) => this.authedFetch(req) });
   }
 
   get state(): SessionState {
     return this._state;
+  }
+
+  /** The current session (token, scope, canonical pubkey), or undefined before the first login. */
+  get session(): Readonly<Session> | undefined {
+    return this._session;
+  }
+
+  /** The key this hub is known by: `hubPublicKey`, moved forward by an endorsed rotation. */
+  get hubPublicKey(): string | undefined {
+    return this._hubPublicKey;
   }
 
   /** "authenticating" after a dead session is the reconnecting state of REST. */
@@ -80,32 +157,59 @@ export class WavvonClient {
     return () => this.stateHandlers.delete(fn);
   }
 
-  /** The current session, logging in if there is none. */
+  /** The current session, logging in if there is none, even when the hub has just refused to. */
   async login(): Promise<Session> {
-    return this.session ?? this.relogin(undefined);
+    if (!this._session) this.refusal = undefined;
+    return this.currentSession();
+  }
+
+  private async currentSession(): Promise<Session> {
+    return this._session ?? this.relogin(undefined);
   }
 
   /** The identity the hub attributes this program's actions to. */
   get canonicalPubkey(): string | undefined {
-    return this.session?.canonicalPubkey;
+    return this._session?.canonicalPubkey;
   }
 
   private relogin(staleToken: string | undefined): Promise<Session> {
     // Someone else already replaced the token this caller saw fail.
-    if (this.session && this.session.token !== staleToken) return Promise.resolve(this.session);
+    if (this._session && this._session.token !== staleToken) return Promise.resolve(this._session);
+    // A program that polls would otherwise log in on every call after a ban, and
+    // use up the hub's login limit for everyone behind its address.
+    if (this.refusal && Date.now() - this.refusal.at < REFUSAL_STANDS_MS) return Promise.reject(this.refusal.error);
     this.loggingIn ??= (async () => {
       this.setState("authenticating");
       try {
-        this.session = await authenticate(this.hubUrl, this.identity, {
+        const info = await this.info();
+        const authUrl =
+          this.opts.authAtFarm === false || this.identity.subkeyCert
+            ? this.hubUrl
+            : farmAuthUrl((info as { farm_url?: string | null }).farm_url, this.hubUrl);
+        const session = await authenticate(authUrl, this.identity, {
           inviteCode: this.opts.inviteCode,
           certifications: this.opts.certifications,
+          securityNonce: this.opts.securityNonce,
+          securityLevel: this.opts.securityLevel,
+          challengeToken: this.opts.challengeToken,
+          allianceVoiceGrant: this.opts.allianceVoiceGrant,
           retry: this.opts.retry,
           fetch: this.opts.fetch,
         });
+        if (authUrl !== this.hubUrl) {
+          await admitFarmToken(this.hubUrl, session.token, this.opts.inviteCode, {
+            fetch: this.opts.fetch,
+            retry: this.opts.retry,
+          });
+        }
+        this._session = session;
+        this.refusal = undefined;
         this.setState("ready");
-        return this.session;
+        this.opts.onSession?.(session);
+        return session;
       } catch (e) {
-        this.session = undefined;
+        this._session = undefined;
+        if (e instanceof HubError && (e.status === 401 || e.status === 403)) this.refusal = { at: Date.now(), error: e };
         this.setState("signed-out");
         throw e;
       } finally {
@@ -123,32 +227,51 @@ export class WavvonClient {
 
   private async authedFetch(input: Request): Promise<Response> {
     const doFetch = this.opts.fetch ?? fetch;
+    const idempotent = IDEMPOTENT_METHODS.has(input.method.toUpperCase());
+    // A file takes as long as the connection needs.
+    const type = input.headers.get("content-type");
+    const retry = type && !type.startsWith("application/json") ? { ...this.opts.retry, timeoutMs: Infinity } : this.opts.retry;
     const send = (token: string) =>
       fetchWithRetry((signal) => {
         const req = new Request(input.clone(), { signal });
         req.headers.set("Authorization", `Bearer ${token}`);
         return doFetch(req);
-      }, this.opts.retry);
-    const { token } = await this.login();
+      }, retry, {}, { idempotent });
+    const { token } = await this.currentSession();
     const res = await send(token);
     if (res.status !== 401) return res;
     await res.body?.cancel().catch(() => {});
     return send((await this.relogin(token)).token);
   }
 
-  /** GET /info, cached; `refresh` re-reads it. */
+  /** GET /info, cached until `hub_updated`; `refresh` re-reads it. */
   async info(refresh = false): Promise<HubInfo> {
-    if (!this.infoCache || refresh) {
+    if (!this.infoCache || refresh || this.infoStale) {
       const doFetch = this.opts.fetch ?? fetch;
       const res = await fetchWithRetry((signal) => doFetch(`${this.hubUrl}/info`, { signal }), this.opts.retry);
       if (!res.ok) throw new HubError(res.status, await res.text());
-      this.infoCache = (await res.json()) as HubInfo;
+      const info = (await res.json()) as HubInfo;
+      this.followKeyRotation(info);
+      this.infoCache = info;
+      this.capsCache = info.capabilities ?? [];
+      this.infoStale = false;
     }
     return this.infoCache;
   }
 
+  private followKeyRotation(info: HubInfo): void {
+    const known = this._hubPublicKey;
+    if (!known || !info.public_key || info.public_key === known) return;
+    if (!rotationAppliesTo(info.rotation, known) || info.rotation.new_pubkey !== info.public_key) {
+      throw new HubIdentityChangedError(known, info.public_key);
+    }
+    this._hubPublicKey = info.public_key;
+    this.opts.onHubKeyRotation?.(known, info.public_key);
+  }
+
   /** Whether the hub advertises `name`. Capabilities, never versions. */
   async hasCapability(name: string): Promise<boolean> {
+    if (this.capsCache && !this.infoStale) return this.capsCache.includes(name);
     return ((await this.info()).capabilities ?? []).includes(name);
   }
 
@@ -198,10 +321,11 @@ export class WavvonClient {
   /**
    * Publishes this program's DH key on this hub. Without it nobody can wrap a
    * voice key to the program and it cannot unwrap theirs. Returns false when
-   * the hub already held exactly this key.
+   * the hub already held exactly this key. `as` names the key to publish
+   * under when it is not the identity's own (a paired device and its master).
    */
-  publishDhKey(): Promise<boolean> {
-    return publishDhKey(this);
+  publishDhKey(opts?: { as?: DhSigner }): Promise<boolean> {
+    return publishDhKey(this, opts);
   }
 
   /**
@@ -221,13 +345,93 @@ export class WavvonClient {
   /**
    * Publishes the DH key, joins the channel's voice room on a socket of its
    * own and opens the audio session. Needs `channels.voice` and
-   * `voice.webrtc`, and the optional `werift` package on Node.
+   * `voice.webrtc`; on Node also the optional `werift` package, in a browser
+   * the platform's RTCPeerConnection. Pass `stream` to ride the program's
+   * main socket instead of opening one.
    */
-  joinVoice(channelId: string): Promise<Voice> {
-    return joinVoice(this, channelId, this.dhPins);
+  joinVoice(channelId: string, opts: JoinVoiceOptions = {}): Promise<Voice> {
+    return joinVoice(this, channelId, this.dhPins, opts);
+  }
+
+  /**
+   * Joins a voice room on another hub of an alliance. This hub vouches for
+   * its member with a short-lived grant; the owning hub re-checks it and
+   * admits a voice-only visitor session, on a socket of its own. Needs
+   * `voice.alliance` on both hubs. The returned `Voice` talks to the owning
+   * hub: its REST calls (floor, pins) and DH key lookups go there too.
+   */
+  async joinAllianceVoice(
+    allianceId: string,
+    channelId: string,
+    opts: Omit<JoinVoiceOptions, "stream"> & { grant?: AllianceVoiceGrant } = {},
+  ): Promise<Voice> {
+    await this.requireCapability("voice.alliance");
+    const { grant: given, ...joinOpts } = opts;
+    const minted = given ?? (await this.mintAllianceVoiceGrant(allianceId, channelId));
+    const ownerUrl = minted.ownerHubUrl.replace(/\/+$/, "");
+    // Ask before signing anything: a hub without alliance voice gets no login from us.
+    const doFetch = this.opts.fetch ?? fetch;
+    const res = await fetchWithRetry((signal) => doFetch(`${ownerUrl}/info`, { signal }), this.opts.retry);
+    if (!res.ok) throw new HubError(res.status, await res.text());
+    if (!((await res.json()) as HubInfo).capabilities?.includes("voice.alliance")) {
+      throw new UnsupportedByHubError("voice.alliance");
+    }
+    const visitor = new WavvonClient({
+      hubUrl: ownerUrl,
+      identity: this.identity,
+      allianceVoiceGrant: minted.grant,
+      hubPublicKey: minted.ownerHubPubkey,
+      dhPins: this.dhPins,
+      fetch: this.opts.fetch,
+      WebSocket: this.opts.WebSocket,
+      retry: this.opts.retry,
+      authAtFarm: this.opts.authAtFarm,
+    });
+    return joinVoice(visitor, channelId, this.dhPins, joinOpts);
+  }
+
+  /**
+   * Mints the grant `joinAllianceVoice` presents to the owning hub, so an app
+   * can show which hub it names before the user confirms and pass it back as
+   * `{ grant }`. Short-lived: mint it close to joining.
+   */
+  async mintAllianceVoiceGrant(allianceId: string, channelId: string): Promise<AllianceVoiceGrant> {
+    const minted = ok(
+      await this.rest.POST("/alliances/{alliance_id}/voice-grant", {
+        params: { path: { alliance_id: allianceId } },
+        body: { channel_id: channelId },
+      }),
+    );
+    if (!minted?.grant || !minted.owner_hub_url) throw new HubError(200, "voice-grant answered without a grant");
+    return { grant: minted.grant, ownerHubUrl: minted.owner_hub_url, ownerHubPubkey: minted.owner_hub_pubkey };
+  }
+
+  /** E2E DMs on this hub; see `Dms`. Publish the DH key first. */
+  dms(opts: DmsOptions = {}): Dms {
+    return new Dms(this, { store: this.dhPins as DmsOptions["store"], ...opts });
   }
 
   // ---- events ----
+
+  /**
+   * The hub WebSocket URL `connect()` opens: a single-use ticket when the hub
+   * offers `ws.ticket`, else the session token. For a program that hands the
+   * socket to another context and keeps the session here. A ticket is good for
+   * one connection: ask again for each. On a hub that offers tickets a failed
+   * ticket request throws (`HubError`, `HubUnavailableError`): the token is
+   * never put in the URL there.
+   */
+  async socketUrl(): Promise<string> {
+    const { token } = await this.currentSession();
+    const base = `${this.hubUrl.replace(/^http/, "ws")}/ws`;
+    // A single-use ticket keeps the session token out of URLs, and so out of
+    // proxy logs. Only an older hub, without tickets, gets the token.
+    if (await this.hasCapability("ws.ticket")) {
+      const { ticket } = ok(await this.rest.POST("/ws/ticket"));
+      return `${base}?ticket=${encodeURIComponent(ticket)}`;
+    }
+    return `${base}?token=${encodeURIComponent(token)}`;
+  }
 
   /** Opens the hub WebSocket. Reconnects, re-authenticates and resumes on its own. */
   connect(opts: EventStreamOptions = {}): EventStream {
@@ -235,24 +439,15 @@ export class WavvonClient {
     if (!WS) throw new TypeError("no global WebSocket here (Node < 22?); pass the `ws` package as options.WebSocket");
     return new EventStream(
       {
-        url: async () => {
-          const { token } = await this.login();
-          const base = `${this.hubUrl.replace(/^http/, "ws")}/ws`;
-          // A single-use ticket keeps the session token out of URLs, and so
-          // out of proxy logs. An older hub only takes the token, and a ticket
-          // request that fails falls back to it: the socket then answers 401
-          // and the stream re-authenticates as before.
-          if (await this.hasCapability("ws.ticket")) {
-            const { data } = await this.rest.POST("/ws/ticket");
-            if (data) return `${base}?ticket=${encodeURIComponent(data.ticket)}`;
-          }
-          return `${base}?token=${encodeURIComponent(token)}`;
-        },
+        url: () => this.socketUrl(),
         reauthenticate: async () => {
-          await this.relogin(this.session?.token);
+          await this.relogin(this._session?.token);
         },
         WebSocket: WS,
         retry: this.opts.retry,
+        onEvent: (event) => {
+          if (event.type === "hub_updated") this.infoStale = true;
+        },
       },
       opts,
     );

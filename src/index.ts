@@ -3,16 +3,163 @@ export {
   BOUND_AUTH_CHALLENGE_SCHEME,
   authChallengeSigningBytes,
   authenticate,
+  deviceIdentity,
   identityFromSeed,
+  subkeyCertSigningBytes,
   type AuthenticateOptions,
+  type CertificationContext,
+  type DeviceIdentityOptions,
   type Identity,
   type Session,
+  type SubkeyCert,
 } from "./auth.js";
+export {
+  BACKUP_FILE_EXTENSION,
+  BACKUP_KDF_PARAMS,
+  decryptBackup,
+  encryptBackup,
+  isBackupEnvelope,
+  suggestBackupFilename,
+  type BackupAccount,
+  type BackupEnvelope,
+  type SaltNonce,
+} from "./backup.js";
+export {
+  ARCHIVE_ENVELOPE_VERSION,
+  ARCHIVE_FILE_EXTENSION,
+  ARCHIVE_FORMAT,
+  decryptArchive,
+  encryptArchive,
+  suggestArchiveFilename,
+  type ArchiveEnvelope,
+} from "./archive.js";
+export { seedToPhrase, phraseToSeed, validatePhrase } from "./phrase.js";
+export { deviceFingerprint } from "./fingerprint.js";
+export {
+  HANDOVER_VERSION,
+  handoverDone,
+  handoverOffer,
+  handoverReady,
+  isHandoverDone,
+  isHandoverOffer,
+  isHandoverReady,
+  isSafeHubUrl,
+  type HandoverDone,
+  type HandoverOffer,
+  type HandoverReady,
+} from "./handover.js";
+export {
+  derivePrefsBlobKey,
+  dhPublicKeyOf,
+  dhScalarFromSeed,
+  masterIdentity,
+  masterPublicKey,
+  masterSeedFromEntropy,
+} from "./master.js";
+export { unwrapBlobKey, unwrapDhScalar, wrapBlobKey, wrapBlobKeyWith } from "./ecies.js";
+export {
+  buildPairingClaim,
+  buildPairingOffer,
+  buildRevocation,
+  buildSubkeyCert,
+  pairingClaimSigningBytes,
+  pairingOfferSigningBytes,
+  recoveryAttestationSigningBytes,
+  recoveryRequestSigningBytes,
+  revocationSigningBytes,
+  signRecoveryAttestation,
+  signRecoveryRequest,
+  verifyPairingClaim,
+  verifyPairingOffer,
+  verifyRevocation,
+  type BuildSubkeyCertOptions,
+  type PairingClaim,
+  type PairingComplete,
+  type PairingOffer,
+  type PairingStatus,
+  type RevocationEntry,
+} from "./identityWire.js";
+export type { HubCallOptions, HubTarget } from "./hubHttp.js";
+export { hubInfo, publicClient } from "./publicClient.js";
+export { hubLandingImageUrl, stickerUrl, uploadUrl } from "./media.js";
+export {
+  ensureSelfDeviceCert,
+  listDeviceCerts,
+  listDeviceRevocations,
+  postDeviceRevocation,
+  registerDeviceCert,
+  revokeDevice,
+  type EnsureSelfDeviceCertOptions,
+} from "./devices.js";
+export {
+  PairingError,
+  approvePairing,
+  awaitPairingClaim,
+  awaitPairingComplete,
+  claimPairing,
+  createPairingOffer,
+  generatePairingToken,
+  generateSubkeySeed,
+  getPairingStatus,
+  parsePairingCode,
+  postPairingClaim,
+  postPairingComplete,
+  postPairingOffer,
+  type ApprovePairingOptions,
+  type ClaimedPairing,
+  type CreatePairingOfferOptions,
+  type PairedDevice,
+  type PairingClaimInfo,
+  type PairingErrorKind,
+  type PairingHost,
+  type PairingPollOptions,
+} from "./pairing.js";
+export {
+  attestRotationRequest,
+  getRecoveryContacts,
+  getRotationRequestBundle,
+  listRecoveryRequestsToAttest,
+  openRotationRequest,
+  removeRecoveryContact,
+  setRecoveryContacts,
+  vouchHubKey,
+  type RecoveryContact,
+  type RecoveryRequestBundle,
+  type RecoveryRequestToAttest,
+  type RecoverySettings,
+} from "./recovery.js";
+export {
+  buildHomeHubList,
+  ensureHomeHubDesignation,
+  getHomeHubDesignation,
+  homeHubListSigningBytes,
+  putHomeHubDesignation,
+  verifyHomeHubList,
+  type HomeHubList,
+} from "./homeHub.js";
+export {
+  PrefsBlobSync,
+  buildPrefsBlob,
+  decryptPrefsBlob,
+  encryptPrefsBlob,
+  getPrefsBlob,
+  prefsBlobSigningBytes,
+  putPrefsBlob,
+  resolvePrefsTargets,
+  verifyPrefsBlob,
+  type PrefsBlobContents,
+  type PrefsBlobSyncOptions,
+  type PrefsSnapshot,
+  type PrefsTargetsOptions,
+  type SavedSticker,
+  type SignedPrefsBlob,
+} from "./prefsBlob.js";
 export {
   WavvonClient,
   ok,
   type AppCommand,
   type AppNeed,
+  type AllianceVoiceGrant,
   type AppNeedStatus,
   type AppProfile,
   type AppRegistration,
@@ -29,11 +176,40 @@ export {
   publishDhKey,
   verifyDhKeyRecord,
   type DhPinStore,
+  type DhSigner,
 } from "./dh.js";
+export { Dms, type Conversation, type DmMessage, type DmStore, type DmsOptions, type MessagesPage, type Sent } from "./dm.js";
+export {
+  decodeDmPlaintext,
+  deriveNonce,
+  dmEnvelopeSigningBytes,
+  dmKeyV1,
+  drEnvelopeSigningBytes,
+  drInitiator,
+  drOpen,
+  drResponder,
+  drSeal,
+  encodeDmPlaintext,
+  federatedPlaintextDmSigningBytes,
+  federatedPlaintextDmV2SigningBytes,
+  kdfCk,
+  kdfRk,
+  openDmV1,
+  verifyDmEnvelope,
+  verifySubkeyCert,
+  type Attachment,
+  type DmEnvelope,
+  type DmPlaintext,
+  type DrSession,
+} from "./dmCrypto.js";
 export {
   AuthSchemeError,
+  BackupError,
+  type BackupErrorKind,
   DhKeyChangedError,
   DhKeyUnsignedError,
+  DmError,
+  type DmErrorKind,
   RecipientHasNoKeyError,
   VoiceError,
   type VoiceErrorKind,
@@ -59,18 +235,44 @@ export {
 export {
   EventStream,
   parseFrame,
+  type AttenuationConfig,
   type ClientMessage,
   type ConnectionState,
   type EventStreamOptions,
   type HubEvent,
+  type HubStreamInfo,
   type KnownEvent,
   type Message,
+  type RawClientMessage,
+  type Reaction,
   type UnknownEvent,
+  type VoiceKeyBundle,
+  type VoiceParticipantInfo,
+  type VoiceRosterEntry,
+  type VoiceZoneSnapshot,
   type WebSocketCtor,
   type WebSocketLike,
   type WsEvent,
 } from "./events.js";
-export { MAX_PAGE_SIZE, paginate } from "./pager.js";
+export { admitFarmToken, farmAuthUrl } from "./farm.js";
+export {
+  PowAbortedError,
+  leadingZeroBits,
+  securityLevelOf,
+  solveSecurityLevel,
+  verifySecurityLevel,
+  type SecurityProof,
+  type SolveOptions,
+} from "./pow.js";
+export {
+  HubIdentityChangedError,
+  hubRotationSigningBytes,
+  rotationAppliesTo,
+  verifyHubRotation,
+  type HubKeyRotation,
+} from "./rotation.js";
+export { MAX_PAGE_SIZE, paginate, type PaginateOptions } from "./pager.js";
+export { RTT_WINDOW, pushSample, rttStats, type RttStats } from "./connectionStats.js";
 export {
   backoffDelay,
   fetchWithRetry,
@@ -104,15 +306,22 @@ export {
 export {
   Voice,
   joinVoice,
-  opusDurationUs,
   voiceKeyUnwrap,
   voiceKeyWrap,
   voicePacketOpen,
-  voicePacketSeal,
   type AudioFrame,
+  type JoinVoiceOptions,
   type Participant,
   type VoiceEvent,
   type Zone,
 } from "./voice.js";
-export { MAX_PACKET as MAX_VOICE_PACKET } from "./voiceTransport.js";
+export { VoiceSealer, opusDurationUs, voicePacketSeal, type SenderKey, type Slot } from "./voiceSealer.js";
+export { MAX_PACKET as MAX_VOICE_PACKET, type Link, type LinkHandlers, type PendingOffer, type VoiceTransport, type VoiceTransportOption } from "./voiceTransport.js";
+export { CameraMesh, type CameraMeshOptions } from "./cameraMesh.js";
+export { StreamRtc, type ShareOptions, type SharedStream, type StreamRole, type StreamRtcOptions } from "./streamRtc.js";
+export type { PeerCtor, Signal, SignalSend } from "./rtcSignal.js";
+export { browserTransport } from "./voiceTransportBrowser.js";
+export { weriftTransport } from "./voiceTransportWerift.js";
+export { resolveTransport } from "./voiceTransportSelect.js";
+export type { VoicePins, WhisperTarget } from "./voiceOps.js";
 export type { components, paths } from "./generated/schema.js";

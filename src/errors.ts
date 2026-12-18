@@ -22,6 +22,8 @@ export class HubUnavailableError extends WavvonError {
     message: string,
     readonly lastStatus?: number,
     options?: { cause?: unknown },
+    /** What the hub said with `lastStatus`: a slowmode 429 names the wait here. */
+    readonly lastBody?: string,
   ) {
     super(message, options);
   }
@@ -111,5 +113,37 @@ export class VoiceError extends WavvonError {
     message: string,
   ) {
     super(message);
+  }
+}
+
+export type DmErrorKind =
+  | "not_signed_by_sender"
+  | "own_message"
+  | "malformed"
+  | "decryption_failed"
+  | "no_session"
+  | "too_many_skipped"
+  | "not_direct"
+  | "no_peer"
+  | "peer_changed";
+
+/** Why one DM could not be read or sent. Per message: a program keeps going. */
+export class DmError extends WavvonError {
+  override name = "DmError";
+  constructor(
+    readonly kind: DmErrorKind,
+    message?: string,
+  ) {
+    super(message ?? kind.replaceAll("_", " "));
+  }
+}
+
+export type BackupErrorKind = "unsupported_backup_format" | "decrypt_failed" | "unsupported_archive_format" | "archive_too_new";
+
+/** A backup or archive file that is not ours, is too new, or did not open (wrong passphrase or damaged). */
+export class BackupError extends WavvonError {
+  override name = "BackupError";
+  constructor(readonly kind: BackupErrorKind) {
+    super(kind);
   }
 }

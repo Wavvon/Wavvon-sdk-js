@@ -13,11 +13,11 @@ A program on Wavvon is a client like any other: an Ed25519 keypair, the same
 challenge-response login, the same permissions. There is no bot account. What
 makes a program an *app* is a role carrying `apps.register`. The design this
 package implements is
-[sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md) (tier 1).
+[sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md) (tier 1, plus identity: devices, pairing, recovery, backup).
 
 - TypeScript, ESM, strict types. Node 20 or later, and browsers.
-- Depends on `@noble/curves`, `@noble/hashes`, `@noble/ciphers` and `openapi-fetch`.
-  Voice also needs `werift` (an optional peer dependency, Node 22+).
+- Depends on `@noble/curves`, `@noble/hashes`, `@noble/ciphers`, `@scure/bip39` and `openapi-fetch`.
+  Voice on Node also needs `werift` (an optional peer dependency, Node 22+); in a browser it uses the native `RTCPeerConnection` and needs nothing.
 - Apache-2.0, so a closed-source program can use it.
 
 ## Install
@@ -68,6 +68,7 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 |---|---|
 | Login (challenge, sign, verify) that renews itself | `WavvonClient`, `authenticate`, `identityFromSeed` |
 | Every REST route, typed from `openapi.yaml` | `client.rest.GET/POST/PUT/PATCH/DELETE` |
+| The same routes with no session, for a hub not joined yet | `publicClient(hubUrl)`, `hubInfo(hubUrl)` |
 | Retry with backoff on 429, 5xx, timeouts | built into `client.rest`; `fetchWithRetry` |
 | Capability checks | `client.hasCapability`, `client.requireCapability` |
 | Keyset paging to the end of a list | `paginate` |
@@ -82,6 +83,27 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 | Mini-app host | `EventStream.announceApp`, `dismissApp`, `sendMiniAppMessage` |
 | Voice: join a room, send and receive end-to-end encrypted Opus | `client.joinVoice(channelId)` -> `Voice` |
 | DH key publish, verified and pinned peer keys | `publishDhKey`, `peerDhKey`, `acceptDhKey` |
+
+## Building a full client
+
+Besides programs, the SDK carries what a user-facing client needs from the login:
+
+```js
+const client = new WavvonClient({
+  hubUrl,
+  identity: deviceIdentity({ seed, subkeyCert, dhScalar }), // a paired device; or seed: for an ordinary identity
+  hubPublicKey,                                            // follow an endorsed key rotation, refuse a stranger
+  session: stored,                                         // adopt a stored token: no login until it dies
+  capabilities: storedCaps,                                // /info capabilities already read: no /info until hub_updated
+  onSession: (s) => persist(s),                            // every token the client obtains itself
+  certifications: (ctx) => gatherFor(ctx.masterPubkey),    // called once per login
+  securityNonce, securityLevel,                            // from solveSecurityLevel(pubkey, level)
+});
+client.session; // { token, scope, canonicalPubkey }
+```
+
+`/auth/*` goes to `/info.farm_url` when it shares the hub origin (a paired device always logs in at the hub).
+The verify request also takes `challengeToken` and `allianceVoiceGrant`.
 
 ## Listing a program in the directory
 
@@ -150,9 +172,7 @@ minimal `.wavvonclient`:
 
 ## Voice
 
-```sh
-npm install werift
-```
+On Node: `npm install werift`. A browser needs nothing; a bundler never sees `werift`.
 
 ```ts
 const voice = await client.joinVoice(channelId); // DH publish, join, WebRTC, key offer
@@ -164,6 +184,30 @@ for await (const ev of voice) {
 await voice.leave();
 ```
 
+**Audio stays outside the SDK.** There is no capture, playback, Opus codec or
+mixing: the program hands in encoded 20 ms Opus packets (`sendOpus`) and gets
+encoded packets out (`audio` events). In a browser that is WebCodecs or a
+worker around libopus; on the desktop it is the native pipeline.
+
+Options of `joinVoice(channelId, opts)`:
+
+- `stream`: the program's main `EventStream`. Voice then rides it instead of opening
+  a socket of its own, and `leave()` leaves it open.
+- `transport`: `"auto"` (default: `RTCPeerConnection` when the global exists,
+  werift otherwise), `"browser"`, `"werift"`, or any `VoiceTransport`.
+- `publishAs`: the signer for the DH key record (a paired device seated under its master).
+
+Room operations on `Voice`: `startWhisper(targets)`, `stopWhisper()`,
+`setWhisperOptout(on)`, `setSelfState(muted, deafened)`, `raiseHand()`,
+`lowerHand(pubkey?)`, `raisedHands()`, `grantTalk(pubkey)`, `listPins()`,
+`pin(pubkey)`, `unpin(pubkey)`, `kick(pubkey)`, `requestMove(pubkey, channelId)`,
+`createZone`, `destroyZone`, `setPosition`. Their pushes arrive as the events
+`hands`, `pins`, `self_state`, `whisper`, `talk_granted`, `move_requested`.
+
+Alliance voice: `client.joinAllianceVoice(allianceId, channelId)` mints a grant on
+your hub, logs in at the owning hub as a voice-only visitor on a socket of its
+own, and returns a `Voice` for that room. Both hubs need `voice.alliance`.
+
 The SDK owns key distribution and rotation, pacing, the replay watermark and
 the position rate limit; mute, deafen, moves and a changed DH key are the
 program's to decide (`setMuted`, `setDeafened`, `move_requested`,
@@ -173,11 +217,48 @@ are pinned in memory; pass `dhPins` (anything with `get` and `set`) to keep
 them across restarts. The design is
 [sdk-voice.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk-voice.md).
 
+## Screen share and camera
+
+Browser (or webview) only: both carry the platform's `MediaStream`. Capture stays
+with the program.
+
+```ts
+import { CameraMesh, StreamRtc } from "@wavvon/sdk";
+
+const streams = new StreamRtc(events, { onFailed: (streamId, role) => {} });
+const screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+const share = streams.share(channelId, screen, { maxKbps: 4000, onEnded: () => {} });
+await share.ready;                                   // rejects with the hub's reason
+share.stop();
+
+events.on("screen_share_started", async (s) => {
+  video.srcObject = await streams.view(s.stream_id, s.has_audio);
+});
+
+// Before joining the voice room: the hub lists the open cameras once, at join.
+const cameras = new CameraMesh(events, channelId, {
+  publicKey,                                         // the key the hub seats you under
+  onStream: (key, stream) => {},
+  onGone: (key) => {},
+  onRefused: (message) => {},                        // the camera is already off again
+});
+cameras.enable(await navigator.mediaDevices.getUserMedia({ video: true }));
+```
+
+`events` is the client's `EventStream`. A program that owns its socket passes a
+`send` function instead and feeds the hub's messages to `handle`. Screen shares go
+through the hub; cameras are peer to peer, and find each other through Google's
+public STUN server unless you pass `iceServers`. A new socket holds none of the
+old one's shares and views: start them again after a reconnect. A camera comes back
+by itself once the room is joined again.
+
 ## Capabilities each feature needs
 
 Hubs say what they support in `GET /info` `capabilities`. The SDK checks those
 strings and never compares version numbers. A feature the hub does not
-advertise throws `UnsupportedByHubError`.
+advertise throws `UnsupportedByHubError`. The client reads `/info` once (at
+login, or the first check) or takes the `capabilities` option, and reads it
+again after a `hub_updated` frame on its stream or `client.info(true)`.
 
 | Feature | Capability |
 |---|---|
@@ -188,6 +269,7 @@ advertise throws `UnsupportedByHubError`.
 | Paging bans, mutes, invites, pending, conversations, pins, polls | `list.cursor.lists` |
 | `ping` / `pong` over the socket | `ws.ping` |
 | `joinVoice` | `channels.voice` and `voice.webrtc` |
+| `StreamRtc` (not checked by the SDK: ask `client.hasCapability` first) | `streams.webrtc` |
 
 Login, REST, the socket and polling need no capability.
 
@@ -196,6 +278,9 @@ Login, REST, the socket and polling need no capability.
 - **A transient failure is never an answer.** 429, 5xx, timeouts and dropped
   connections are retried with capped exponential backoff and jitter. If the
   budget runs out you get `HubUnavailableError`, not an empty list or a 404.
+  `PrefsBlobSync.pull()` follows the same rule: `null` means at least one
+  target answered and none held a readable blob; when no target answered it
+  throws `HubUnavailableError`.
   Set `retry: { maxAttempts: Infinity }` to wait forever.
 - **Sessions renew themselves.** A 401 triggers one fresh login and a retry.
   `client.onStateChange` and `events.onStateChange` show when it is happening.

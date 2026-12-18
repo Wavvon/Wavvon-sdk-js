@@ -49,8 +49,23 @@ export async function fetchDhRecord(client: WavvonClient, pubkey: string): Promi
   return rec.dh_pubkey_hex;
 }
 
-export async function publishDhKey(client: WavvonClient): Promise<boolean> {
-  const own = client.identity.publicKey;
+/** A key that can sign a DH key record: an `Identity`, or the master of a paired device. */
+export interface DhSigner {
+  readonly publicKey: string;
+  sign(message: Uint8Array): Uint8Array;
+}
+
+/**
+ * Publishes this program's DH key on this hub. The record is signed by
+ * `opts.as` (default: the identity itself) and stored under that key, which
+ * must be the one this hub seats the program as: a paired device whose hub
+ * knows it by the master key passes a signer for the master, and one the hub
+ * knows by the device key passes nothing. Returns false when the hub already
+ * held exactly this key.
+ */
+export async function publishDhKey(client: WavvonClient, opts: { as?: DhSigner } = {}): Promise<boolean> {
+  const signer = opts.as ?? client.identity;
+  const own = signer.publicKey;
   const dh = client.identity.dhPublicKey;
   if (!dh) throw new TypeError("this Identity has no DH key; build it with identityFromSeed");
   try {
@@ -58,7 +73,7 @@ export async function publishDhKey(client: WavvonClient): Promise<boolean> {
   } catch (e) {
     if (!(e instanceof DhKeyUnsignedError)) throw e;
   }
-  const signature = client.identity.sign(dhKeySigningBytes(own, dh));
+  const signature = signer.sign(dhKeySigningBytes(own, dh));
   const res = await client.rest.PUT("/identity/{pubkey}/dh-key", {
     params: { path: { pubkey: own } },
     body: { dh_pubkey_hex: dh, signature_hex: bytesToHex(signature) },

@@ -138,6 +138,12 @@ export type VoiceEvent =
   | { type: "kicked" }
   /** The socket dropped, which ended the room on the hub; the SDK is joining again with a fresh key. If that fails, the error is reported and the room closes. */
   | { type: "rejoining" }
+  /**
+   * The room is joined again. Its roster, sender ids and `maySpeak` are new,
+   * and the hub forgot what it held with the old session: an open camera, the
+   * mute and deafen state. Comes ahead of what the hub sends right after the join.
+   */
+  | { type: "rejoined" }
   /** A participant could not be given this program's key (no DH key, or a changed one), so it cannot hear it. */
   | { type: "key_skipped"; publicKey: string; reason: string }
   /** The raised hands of the room (the floor in a room with a talk-power threshold), after any change. */
@@ -710,6 +716,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this.link = link;
     this.inRoom = true;
     void this.offerTo(participants.map((p) => p.publicKey).filter((k) => k !== this.me));
+    if (again) this.emit({ type: "rejoined" });
     for (const ev of deferred) this.handleEvent(ev);
     return true;
   }

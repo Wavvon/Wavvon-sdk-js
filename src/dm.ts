@@ -35,10 +35,12 @@ import { paginate } from "./pager.js";
 
 /**
  * Where ratchet sessions, pinned peer DH keys, each conversation's pinned peer
- * and the program's own sent plaintext live (keys `dr/<conv>`, `dh-pin/<pubkey>`,
- * `peer/<conv>`, `own/<messageId>`). A `Map` is the in-memory default and
- * loses every conversation on restart; a program that wants to keep reading
- * passes a persistent one. Writes of one session are serialised by the SDK.
+ * and the program's own sent plaintext live (keys `dr/<conv>`, `dr-alt/<conv>`,
+ * `dh-pin/<pubkey>`, `peer/<conv>`, `own/<messageId>`). A `Map` is the
+ * in-memory default and loses every conversation on restart; a program that
+ * wants to keep reading passes a persistent one. Writes of one session are
+ * serialised by the SDK. Without `delete` a session is never set aside (see
+ * `DrMeta`).
  */
 export interface DmStore extends DhPinStore {
   delete?(key: string): unknown;
@@ -108,6 +110,23 @@ interface Row {
   encrypted_envelope?: unknown;
 }
 
+/**
+ * What a conversation keeps besides its current session (`dr/<conv>`), under
+ * `dr-alt/<conv>`. Ratchet state is per device while a person's devices share
+ * the conversation and the static DH key, so a device that joins later starts
+ * its own session. The receiver keeps the sessions it has seen, opens with
+ * whichever one a message came on and replies on the one the newest message
+ * came on; a device that sees it is no longer on the peer's newest session
+ * sets its own aside, so its next send starts one the peer can follow.
+ */
+interface DrMeta {
+  /** `created_at` of the newest message the current session sent or opened. */
+  last?: number;
+  /** Earlier sessions, most recent first, still readable when a device writes on one. */
+  alts: DrSession[];
+}
+
+const ALT_CAP = 3;
 const PLAIN_CACHE = 2048;
 const SEEN_CAP = 4096;
 const PLAINTEXT_SIGNER_CERT_CAP = "dms.plaintext.signercert";
@@ -286,6 +305,7 @@ export class Dms {
     if (!isDirect(c)) throw new DmError("not_direct", "not a direct conversation");
     const body = await this.locked(async () => this.sealDr(c, me, message));
     const sent = await this.post(conv, { encrypted_envelope: body });
+    await this.locked(async () => this.touch(conv, sent.createdAt));
     // A ratchet cannot read its own output: keep what we sent.
     let stashed = true;
     try {
@@ -343,6 +363,9 @@ export class Dms {
     if (!session) {
       const their = await peerDhKey(this.keyClient, this.store, peer);
       session = drInitiator(this.dh(), their, c.id);
+      // A new session has carried nothing yet: the send sets when it did.
+      const meta = await this.load<DrMeta>(`dr-alt/${c.id}`);
+      await this.saveMeta(c.id, { alts: meta?.alts ?? [] });
     } else {
       // The session no longer needs the key, but the pin still decides whether
       // anything may be sent: a changed key refuses here as on the first send.
@@ -455,7 +478,11 @@ export class Dms {
     if (hit) return hit;
     if (row.sender === me) {
       const own = await this.store.get(`own/${row.id}`);
-      if (own === undefined) throw new DmError("own_message", "sent from another device, or this store was cleared");
+      if (own === undefined) {
+        const env = row.encrypted_envelope as DmEnvelope | null | undefined;
+        if (env?.v === 2) await this.locked(async () => this.otherDeviceWrote(conv, env, row.created_at));
+        throw new DmError("own_message", "sent from another device, or this store was cleared");
+      }
       return decodeDmPlaintext(new TextEncoder().encode(own));
     }
     const env = row.encrypted_envelope as DmEnvelope | null | undefined;
@@ -466,7 +493,7 @@ export class Dms {
     const certMaster = env.signer_cert?.master_pubkey;
     if (certMaster && certMaster !== row.sender && pinnedMaster === undefined) await this.store.set(masterKey, certMaster);
     const plain = await this.locked(async () => {
-      const bytes = env.v === 2 ? await this.openDr(conv, env, row.sender) : this.openV1(conv, env);
+      const bytes = env.v === 2 ? await this.openDr(conv, env, row.sender, row.created_at) : this.openV1(conv, env);
       return decodeDmPlaintext(bytes);
     });
     s.plain.set(row.id, plain);
@@ -485,23 +512,106 @@ export class Dms {
     return openDmV1(this.dh()(their), conv, env.nonce_hex, env.ciphertext_hex);
   }
 
-  private async openDr(conv: string, env: DmEnvelope, sender: string): Promise<Uint8Array> {
+  private async drMeta(conv: string, hasCurrent: boolean): Promise<DrMeta> {
+    const meta = await this.load<DrMeta>(`dr-alt/${conv}`);
+    if (meta) return meta;
+    // A session from before this record existed: when it last carried a
+    // message is unknown, so it counts as now and nothing older displaces it.
+    const fresh: DrMeta = hasCurrent ? { last: Math.floor(Date.now() / 1000), alts: [] } : { alts: [] };
+    if (hasCurrent) await this.store.set(`dr-alt/${conv}`, JSON.stringify(fresh));
+    return fresh;
+  }
+
+  private async saveMeta(conv: string, meta: DrMeta): Promise<void> {
+    await this.store.set(`dr-alt/${conv}`, JSON.stringify(meta));
+  }
+
+  /** Our message at `at` went out on the current session. */
+  private async touch(conv: string, at: number): Promise<void> {
+    const meta = await this.drMeta(conv, true);
+    if (meta.last === undefined || at > meta.last) await this.saveMeta(conv, { ...meta, last: at });
+  }
+
+  /** `session` carried the newest message: it becomes the one we reply on. */
+  private async adopt(conv: string, session: DrSession, current: DrSession | undefined, alts: DrSession[], at: number): Promise<void> {
+    await this.store.set(`dr/${conv}`, JSON.stringify(session));
+    await this.saveMeta(conv, { last: at, alts: (current ? [current, ...alts] : alts).slice(0, ALT_CAP) });
+  }
+
+  /**
+   * The peer has moved on from the current session (another of our devices
+   * wrote, or they wrote on a session we do not hold): keep it readable but
+   * stop sending on it, so the next send starts a session they can open.
+   */
+  private async setAside(conv: string, current: DrSession, meta: DrMeta): Promise<void> {
+    if (!this.store.delete) return;
+    await this.saveMeta(conv, { ...meta, alts: [current, ...meta.alts].slice(0, ALT_CAP) });
+    await this.store.delete(`dr/${conv}`);
+  }
+
+  private async otherDeviceWrote(conv: string, env: DmEnvelope, at: number): Promise<void> {
+    const current = await this.load<DrSession>(`dr/${conv}`);
+    // Our own chain carries our current ratchet key: that is this device.
+    if (!current || env.dh_pubkey_hex === current.dhsPub) return;
+    const meta = await this.drMeta(conv, true);
+    if (meta.last === undefined || at > meta.last) await this.setAside(conv, current, meta);
+  }
+
+  private async openDr(conv: string, env: DmEnvelope, sender: string, at: number): Promise<Uint8Array> {
     const key = `dr/${conv}`;
-    let session = await this.load<DrSession>(key);
-    if (!session) {
-      // First inbound message of a conversation this side never sent in.
-      const their = await peerDhKey(this.keyClient, this.store, sender);
-      session = drResponder(this.dh(), their, conv, env.dh_pubkey_hex);
-    }
+    const current = await this.load<DrSession>(key);
+    const meta = await this.drMeta(conv, current !== undefined);
+    const newer = meta.last === undefined || at > meta.last;
     let ct: Uint8Array;
     try {
       ct = hexToBytes(env.ciphertext_hex);
     } catch {
       throw new DmError("malformed", "ciphertext_hex");
     }
-    const opened = drOpen(session, env.dh_pubkey_hex, env.message_index ?? -1, env.prev_count ?? 0, ct);
-    await this.store.set(key, JSON.stringify(opened.session));
-    return opened.plaintext;
+    const dhr = env.dh_pubkey_hex;
+    const index = env.message_index ?? -1;
+    const prev = env.prev_count ?? 0;
+    let failure: DmError | undefined;
+    const attempt = (make: () => DrSession) => {
+      try {
+        return drOpen(make(), dhr, index, prev, ct);
+      } catch (e) {
+        if (!(e instanceof DmError)) throw e;
+        failure ??= e;
+        return undefined;
+      }
+    };
+
+    if (current) {
+      const opened = attempt(() => current);
+      if (opened) {
+        await this.store.set(key, JSON.stringify(opened.session));
+        if (newer) await this.saveMeta(conv, { ...meta, last: at });
+        return opened.plaintext;
+      }
+    }
+    for (const [i, alt] of meta.alts.entries()) {
+      const opened = attempt(() => alt);
+      if (!opened) continue;
+      const rest = meta.alts.filter((_, j) => j !== i);
+      if (newer) await this.adopt(conv, opened.session, current, rest, at);
+      else await this.saveMeta(conv, { ...meta, alts: meta.alts.map((s, j) => (j === i ? opened.session : s)) });
+      return opened.plaintext;
+    }
+    // A chain that never took a DH ratchet step may be a fresh start from the
+    // static keys: the first message of a conversation, or of a device of the
+    // peer's that has no session yet. A key we already ratcheted onto is not.
+    if (prev === 0 && ![current, ...meta.alts].some((s) => s?.dhr === dhr)) {
+      const their = await peerDhKey(this.keyClient, this.store, sender);
+      const opened = attempt(() => drResponder(this.dh(), their, conv, dhr));
+      if (opened) {
+        if (newer) await this.adopt(conv, opened.session, current, meta.alts, at);
+        return opened.plaintext;
+      }
+    }
+    // A newer message we cannot open was written on a session we do not hold.
+    if (current && newer) await this.setAside(conv, current, meta);
+    throw failure ?? new DmError("decryption_failed");
   }
 }
 

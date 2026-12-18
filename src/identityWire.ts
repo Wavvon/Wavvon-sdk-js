@@ -32,14 +32,22 @@ export interface PairingComplete {
   cert: SubkeyCert;
   /** The prefs-blob key wrapped for the claiming subkey; "" when none is handed over. */
   wrapped_blob_key_hex: string;
-  /** The canonical DM DH scalar wrapped for the claiming subkey. Absent on hubs and clients that predate it. */
-  wrapped_dh_seed_hex?: string;
+  /** The history bundle's key, ECIES-wrapped for the claiming subkey; only when history was sent. */
+  wrapped_history_key_hex?: string;
+  /** Lowercase hex SHA-256 of the uploaded bundle; with `wrapped_history_key_hex`. */
+  history_sha256?: string;
 }
 
 export type PairingStatus =
   | { state: "pending" }
   | { state: "claimed"; subkey_pubkey: string; device_label: string }
-  | { state: "complete"; cert: SubkeyCert; wrapped_blob_key_hex: string; wrapped_dh_seed_hex?: string }
+  | {
+      state: "complete";
+      cert: SubkeyCert;
+      wrapped_blob_key_hex: string;
+      wrapped_history_key_hex?: string | null;
+      history_sha256?: string | null;
+    }
   | { state: "expired" };
 
 const sign = (message: Uint8Array, seed: string | Uint8Array): string =>

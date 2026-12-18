@@ -1,50 +1,44 @@
-// E2E DMs for a program (sdk-dm.md): 1:1 double ratchet (v2 send, v2 and v1
-// receive). Nothing here falls back to plaintext when encryption is
+// E2E DMs for a program (sdk-dm.md, multi-device-dms.md): every linked device
+// reads and writes every conversation. A message is sealed once under a fresh
+// key K, and K is wrapped in one slot per device of the peer and of this
+// program's own other devices, each through a double ratchet between the two
+// device keys. Nothing here falls back to plaintext when encryption is
 // impossible: that is the separate, explicit `sendPlaintext`.
 
 import { bytesToHex, hexToBytes } from "./bytes.js";
 import type { WavvonClient } from "./client.js";
-import { acceptDhKey, peerDhKey, type DhPinStore } from "./dh.js";
+import { Devices, type DeviceEvent, type DeviceList, type KeyStore } from "./deviceKeys.js";
 import {
   decodeDmPlaintext,
+  dmV3BodyOpen,
+  dmV3BodySeal,
+  dmV3SigningBytes,
+  dmV3SlotOpen,
+  dmV3SlotSeal,
   drInitiator,
-  drOpen,
+  drNextSendKey,
+  drReceive,
   drResponder,
-  drSeal,
-  drEnvelopeSigningBytes,
   encodeDmPlaintext,
   federatedPlaintextDmSigningBytes,
   federatedPlaintextDmV2SigningBytes,
-  openDmV1,
-  verifyDmEnvelope,
+  generateMessageKey,
+  verifyDmEnvelopeV3,
   type Attachment,
-  type DhFn,
-  type DmEnvelope,
+  type DmEnvelopeV3,
   type DmPlaintext,
+  type DmSlot,
   type DrSession,
 } from "./dmCrypto.js";
-import {
-  DhKeyChangedError,
-  DhKeyUnsignedError,
-  DmError,
-  HubError,
-  RecipientHasNoKeyError,
-  type WavvonError,
-} from "./errors.js";
+import { DmError, HubError, MasterChangedError, RecipientHasNoDevicesError, type WavvonError } from "./errors.js";
+import type { HistoryMessage } from "./history.js";
 import { paginate } from "./pager.js";
 
 /**
- * Where ratchet sessions, pinned peer DH keys, each conversation's pinned peer
- * and the program's own sent plaintext live (keys `dr/<conv>`, `dr-alt/<conv>`,
- * `dh-pin/<pubkey>`, `peer/<conv>`, `own/<messageId>`). A `Map` is the
- * in-memory default and loses every conversation on restart; a program that
- * wants to keep reading passes a persistent one. Writes of one session are
- * serialised by the SDK. Without `delete` a session is never set aside (see
- * `DrMeta`).
+ * Where the device key, pins, ratchet sessions and the plaintext this device
+ * has read or sent live. See `KeyStore`.
  */
-export interface DmStore extends DhPinStore {
-  delete?(key: string): unknown;
-}
+export type DmStore = KeyStore;
 
 export interface Conversation {
   id: string;
@@ -57,8 +51,9 @@ export interface Conversation {
 
 /**
  * One message as read. `content` is per message: a program keeps going past
- * one it cannot read, and `error` says why. A row the hub stored in the clear
- * has `encrypted === false`; what to do about that is the program's call.
+ * one it cannot read, and `error` says why (`not_for_this_device` for a
+ * message sealed before this device was linked). A row the hub stored in the
+ * clear has `encrypted === false`; what to do about that is the program's call.
  */
 export interface DmMessage {
   id: string;
@@ -67,6 +62,8 @@ export interface DmMessage {
   senderName: string | null;
   createdAt: number;
   encrypted: boolean;
+  /** The device that sent it, for an encrypted message. */
+  senderDeviceId: string | null;
   content: DmPlaintext | null;
   error: WavvonError | null;
   deliveryFailed: boolean;
@@ -77,6 +74,8 @@ export interface Sent {
   createdAt: number;
   /** False when the message went out but our readable copy could not be stored. */
   stashed: boolean;
+  /** How many devices the message was sealed to (the peer's and this program's other ones). */
+  devices: number;
 }
 
 export interface MessagesPage {
@@ -87,14 +86,13 @@ export interface MessagesPage {
 }
 
 export interface DmsOptions {
-  store?: DmStore;
+  /** The device layer; default `client.devices()`. */
+  devices?: Devices;
   /**
-   * The key conversations know this program by (a paired device's master).
-   * Default: what the hub's session says.
+   * The key conversations know this program by. Default: what the hub's
+   * session says.
    */
   canonicalPubkey?: string;
-  /** Where peers' DH keys are looked up. Default: the DM hub's own client. */
-  keyClient?: WavvonClient;
 }
 
 interface Row {
@@ -110,30 +108,12 @@ interface Row {
   encrypted_envelope?: unknown;
 }
 
-/**
- * What a conversation keeps besides its current session (`dr/<conv>`), under
- * `dr-alt/<conv>`. Ratchet state is per device while a person's devices share
- * the conversation and the static DH key, so a device that joins later starts
- * its own session. The receiver keeps the sessions it has seen, opens with
- * whichever one a message came on and replies on the one the newest message
- * came on; a device that sees it is no longer on the peer's newest session
- * sets its own aside, so its next send starts one the peer can follow.
- */
-interface DrMeta {
-  /** `created_at` of the newest message the current session sent or opened. */
-  last?: number;
-  /** Earlier sessions, most recent first, still readable when a device writes on one. */
-  alts: DrSession[];
-}
-
-const ALT_CAP = 3;
 const PLAIN_CACHE = 2048;
 const SEEN_CAP = 4096;
+const SEND_ATTEMPTS = 4;
 const PLAINTEXT_SIGNER_CERT_CAP = "dms.plaintext.signercert";
 const PLAINTEXT_V2_CAP = "dms.plaintext.v2";
 
-// A ratchet message key is used once, so reading a message twice needs the
-// plaintext kept from the first read; bounded, and a restart forgets it.
 interface Shared {
   chain: Promise<void>;
   plain: Map<string, DmPlaintext>;
@@ -154,17 +134,15 @@ function bounded<T>(set: Set<T>, v: T, cap: number): void {
 
 /** Errors that belong to one message, not to the call that read it. */
 function perMessage(e: unknown): e is WavvonError {
-  return (
-    e instanceof DmError ||
-    e instanceof RecipientHasNoKeyError ||
-    e instanceof DhKeyChangedError ||
-    e instanceof DhKeyUnsignedError
-  );
+  return e instanceof DmError || e instanceof RecipientHasNoDevicesError || e instanceof MasterChangedError;
 }
 
+const sessionKey = (conv: string, mine: string, theirs: string) => `dr3/${conv}/${mine}/${theirs}`;
+const prevKey = (conv: string, mine: string, theirs: string) => `dr3prev/${conv}/${mine}/${theirs}`;
+
 export class Dms {
+  readonly devices: Devices;
   private readonly store: DmStore;
-  private readonly keyClient: WavvonClient;
 
   /**
    * `client` is the hub the DMs live on: the program's home hub, not
@@ -175,18 +153,17 @@ export class Dms {
     private readonly client: WavvonClient,
     private readonly opts: DmsOptions = {},
   ) {
-    this.store = opts.store ?? new Map<string, string>();
-    this.keyClient = opts.keyClient ?? client;
+    this.devices = opts.devices ?? client.devices();
+    this.store = this.devices.store;
+  }
+
+  /** Device notices for the app to render; see `DeviceEvent`. */
+  onEvent(fn: (e: DeviceEvent) => void): () => void {
+    return this.devices.onEvent(fn);
   }
 
   private async me(): Promise<string> {
     return this.opts.canonicalPubkey ?? (await this.client.login()).canonicalPubkey;
-  }
-
-  private dh(): DhFn {
-    const dh = this.client.identity.dh;
-    if (!dh) throw new TypeError("this Identity has no DH key; build it with identityFromSeed or deviceIdentity");
-    return dh;
   }
 
   private async locked<T>(fn: () => Promise<T>): Promise<T> {
@@ -233,14 +210,13 @@ export class Dms {
       { supported: () => this.client.hasCapability("list.cursor.lists") },
     );
     for await (const c of pages) out.push(c);
-    // Direct messages are 1:1 only: a group an older hub still holds is not listed.
     return out.filter(isDirect);
   }
 
   /**
    * A direct conversation with `member`; the hub adds the caller, and returns
    * the existing one rather than a duplicate. `via` is for a person on another
-   * hub: where to reach them and, when known, their master key.
+   * hub: where to reach them and, when known, their master key (pinned).
    */
   async createConversation(member: string, via?: { hubUrl: string; masterPubkey?: string }): Promise<Conversation> {
     const res = await this.client.rest.POST("/conversations", {
@@ -251,10 +227,9 @@ export class Dms {
       },
     });
     if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+    if (via) await this.devices.rememberPeer(member, via.hubUrl, via.masterPubkey);
     return res.data as Conversation;
   }
-
-  // ---- peer keys ----
 
   /** The other member of a direct conversation, held to the one first seen. */
   private async peerOf(c: Conversation, me: string): Promise<string> {
@@ -268,25 +243,30 @@ export class Dms {
   }
 
   /**
-   * The peer of `c` when their DH key changed since it was pinned, for a
-   * warning on opening a conversation; null otherwise. A failed lookup is not
-   * a change: sending checks again and refuses then.
+   * Whether the conversation is blocked because the peer's master changed
+   * (the whole-conversation warning); null when it is not. A failed lookup is
+   * not a change: sending checks again and refuses then.
    */
-  async peerKeyChanged(c: Conversation): Promise<string | null> {
+  async peerMasterChanged(c: Conversation): Promise<MasterChangedError | null> {
     const me = await this.me();
     const peer = c.members.find((m) => m !== me);
     if (!peer) return null;
     try {
-      await peerDhKey(this.keyClient, this.store, peer);
+      await this.devices.list(peer);
       return null;
     } catch (e) {
-      return e instanceof DhKeyChangedError ? peer : null;
+      return e instanceof MasterChangedError ? e : null;
     }
   }
 
-  /** The user checked with `pubkey` and accepts the key the hub now holds. */
-  acceptDhKey(pubkey: string): Promise<void> {
-    return acceptDhKey(this.keyClient, this.store, pubkey);
+  /** The user checked with `pubkey` and accepts the master its devices now name. */
+  acceptMaster(pubkey: string): Promise<void> {
+    return this.devices.acceptMaster(pubkey);
+  }
+
+  /** The user checked and accepts the new key of one known device. */
+  acceptDeviceKey(master: string, deviceId: string): Promise<void> {
+    return this.devices.acceptDeviceKey(master, deviceId);
   }
 
   // ---- send ----
@@ -296,24 +276,124 @@ export class Dms {
   }
 
   /**
-   * Encrypts with the double ratchet and sends. Throws `RecipientHasNoKeyError`,
-   * `DhKeyChangedError` or a hub error rather than ever sending in the clear.
+   * Seals the message once and wraps its key for every live device of the
+   * peer and of this program's other devices, then sends. A `devices_changed`
+   * answer refreshes the lists and seals again. Throws
+   * `RecipientHasNoDevicesError`, `MasterChangedError` or a hub error rather
+   * than ever sending in the clear.
    */
   async send(conv: string, message: DmPlaintext): Promise<Sent> {
+    await this.client.requireCapability("dms.devices");
+    await this.devices.ensurePublished();
     const me = await this.me();
     const c = await this.conversation(conv);
     if (!isDirect(c)) throw new DmError("not_direct", "not a direct conversation");
-    const body = await this.locked(async () => this.sealDr(c, me, message));
-    const sent = await this.post(conv, { encrypted_envelope: body });
-    await this.locked(async () => this.touch(conv, sent.createdAt));
-    // A ratchet cannot read its own output: keep what we sent.
-    let stashed = true;
-    try {
-      await this.store.set(`own/${sent.id}`, JSON.stringify({ content: message.content, attachments: message.attachments }));
-    } catch {
-      stashed = false;
+    const peer = await this.peerOf(c, me);
+    await this.dropLegacy(conv);
+    const id = this.client.identity;
+    const cert = await this.devices.ownCert();
+    let messageId = crypto.randomUUID();
+    let fresh = false;
+    for (let attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
+      const mine = await this.devices.list(this.devices.ownMaster, { fresh });
+      const theirs = await this.devices.list(peer, { fresh });
+      const envelope = await this.locked(() => this.seal(c.id, me, messageId, message, mine, theirs, peer));
+      envelope.signer_cert = cert;
+      envelope.signature_hex = bytesToHex(
+        id.sign(dmV3SigningBytes(envelope.conv_id, envelope.message_id, envelope.sender_device_id, envelope.body_nonce_hex, envelope.body_ct_hex, envelope.slots)),
+      );
+      const res = await this.client.rest.POST("/conversations/{conversation_id}/messages", {
+        params: { path: { conversation_id: conv } },
+        body: { encrypted_envelope: envelope } as never,
+        parseAs: "text",
+      });
+      if (res.response.status === 409) {
+        // openapi-fetch hands back a JSON error body already parsed.
+        const body = typeof res.error === "string" ? res.error : JSON.stringify(res.error ?? "");
+        if (body.includes("message_id_taken")) {
+          messageId = crypto.randomUUID();
+          continue;
+        }
+        let parsed: { error?: string; masters?: Record<string, never> } = {};
+        try {
+          parsed = (typeof res.error === "string" ? JSON.parse(res.error) : res.error) as typeof parsed;
+        } catch {
+          // not the devices_changed shape
+        }
+        if (parsed.error === "devices_changed") {
+          await this.devices.ingestFromConflict(parsed.masters ?? {});
+          fresh = true;
+          continue;
+        }
+        throw new HubError(409, body);
+      }
+      if (!res.response.ok) throw new HubError(res.response.status, String(res.error ?? ""));
+      const m = JSON.parse(String(res.data)) as { id: string; created_at: number };
+      // A ratchet cannot read its own output: keep what we sent.
+      let stashed = true;
+      try {
+        await this.store.set(`own/${m.id}`, JSON.stringify({ content: message.content, attachments: message.attachments }));
+      } catch {
+        stashed = false;
+      }
+      return { id: m.id, createdAt: m.created_at, stashed, devices: envelope.slots.length };
     }
-    return { ...sent, stashed };
+    throw new DmError("devices_changed", "the device lists kept changing while sending");
+  }
+
+  private async seal(
+    conv: string,
+    me: string,
+    messageId: string,
+    message: DmPlaintext,
+    mine: DeviceList,
+    theirs: DeviceList,
+    peer: string,
+  ): Promise<DmEnvelopeV3> {
+    const own = await this.devices.ownKey();
+    const secret = await this.devices.ownSecret();
+    const peerTargets = theirs.devices.filter((d) => !d.blocked);
+    if (!peerTargets.length) throw new RecipientHasNoDevicesError(peer);
+    const targets = [...peerTargets, ...mine.devices.filter((d) => !d.blocked && d.record.device_id !== own.deviceId)];
+    const key = generateMessageKey();
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const body = dmV3BodySeal(key, nonce, conv, messageId, encodeDmPlaintext(message));
+    const slots: DmSlot[] = [];
+    for (const t of targets) {
+      const theirId = t.record.device_id;
+      const sk = sessionKey(conv, own.deviceId, theirId);
+      let session = await this.load<DrSession>(sk);
+      session ??= drInitiator(secret, hexToBytes(t.record.dh_pubkey_hex), conv);
+      const step = drNextSendKey(session);
+      // Persisted before the POST: a key is never used twice, and a failed
+      // send leaves a gap the receiver skips over.
+      await this.store.set(sk, JSON.stringify(step.session));
+      slots.push({
+        device_id: theirId,
+        dh_pubkey_hex: session.dhsPub,
+        message_index: step.index,
+        prev_count: step.prev,
+        key_ct_hex: bytesToHex(dmV3SlotSeal(step.messageKey, key)),
+      });
+    }
+    return {
+      v: 3,
+      conv_id: conv,
+      message_id: messageId,
+      sender_pubkey: me,
+      sender_device_id: own.deviceId,
+      body_nonce_hex: bytesToHex(nonce),
+      body_ct_hex: bytesToHex(body),
+      slots,
+      signature_hex: "",
+    };
+  }
+
+  /** Sessions of the shared-key model are deleted: they can never be read again. */
+  private async dropLegacy(conv: string): Promise<void> {
+    if (!this.store.delete) return;
+    await this.store.delete(`dr/${conv}`);
+    await this.store.delete(`dr-alt/${conv}`);
   }
 
   /**
@@ -336,69 +416,19 @@ export class Dms {
       ? federatedPlaintextDmV2SigningBytes(conv, c.conv_type, content, messageId!, createdAt!, c.members)
       : federatedPlaintextDmSigningBytes(conv, c.conv_type, content);
     const signature = asSelf || certOk ? bytesToHex(id.sign(signed)) : undefined;
-    const sent = await this.post(conv, {
-      content,
-      attachments,
-      plaintext_signature: signature,
-      plaintext_signer_cert: certOk ? cert : undefined,
-      ...(signature && v2 ? { message_id: messageId, created_at: createdAt } : {}),
-    });
-    return { ...sent, stashed: false };
-  }
-
-  private async post(conv: string, body: object): Promise<{ id: string; createdAt: number }> {
     const res = await this.client.rest.POST("/conversations/{conversation_id}/messages", {
       params: { path: { conversation_id: conv } },
-      body: body as never,
+      body: {
+        content,
+        attachments,
+        plaintext_signature: signature,
+        plaintext_signer_cert: certOk ? cert : undefined,
+        ...(signature && v2 ? { message_id: messageId, created_at: createdAt } : {}),
+      } as never,
     });
     if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
     const m = res.data as { id: string; created_at: number };
-    return { id: m.id, createdAt: m.created_at };
-  }
-
-  private async sealDr(c: Conversation, me: string, message: DmPlaintext): Promise<object> {
-    const peer = await this.peerOf(c, me);
-    const key = `dr/${c.id}`;
-    let session = await this.load<DrSession>(key);
-    if (!session) {
-      const their = await peerDhKey(this.keyClient, this.store, peer);
-      session = drInitiator(this.dh(), their, c.id);
-      // A new session has carried nothing yet: the send sets when it did.
-      const meta = await this.load<DrMeta>(`dr-alt/${c.id}`);
-      await this.saveMeta(c.id, { alts: meta?.alts ?? [] });
-    } else {
-      // The session no longer needs the key, but the pin still decides whether
-      // anything may be sent: a changed key refuses here as on the first send.
-      // A key that is gone is not a change; the session goes on.
-      try {
-        await peerDhKey(this.keyClient, this.store, peer);
-      } catch (e) {
-        if (!(e instanceof RecipientHasNoKeyError)) throw e;
-      }
-    }
-    const id = this.client.identity;
-    if (id.publicKey !== me && !id.subkeyCert) {
-      throw new TypeError("the signing key is not the canonical key and the identity has no subkey cert");
-    }
-    const dhPub = session.dhsPub;
-    const sealed = drSeal(session, encodeDmPlaintext(message));
-    // Persisted before the POST: a key is never used twice, and a failed send
-    // leaves a gap the receiver skips over.
-    await this.store.set(key, JSON.stringify(sealed.session));
-    const ctHex = bytesToHex(sealed.ciphertext);
-    const envelope: DmEnvelope = {
-      sender_pubkey: me,
-      conv_id: c.id,
-      ciphertext_hex: ctHex,
-      nonce_hex: "",
-      dh_pubkey_hex: dhPub,
-      signature_hex: bytesToHex(id.sign(drEnvelopeSigningBytes(c.id, sealed.index, sealed.prev, ctHex, dhPub))),
-      v: 2,
-      message_index: sealed.index,
-      prev_count: sealed.prev,
-    };
-    if (id.publicKey !== me && id.subkeyCert) envelope.signer_cert = id.subkeyCert;
-    return envelope;
+    return { id: m.id, createdAt: m.created_at, stashed: false, devices: 0 };
   }
 
   // ---- receive ----
@@ -440,6 +470,49 @@ export class Dms {
     for (const row of await this.rows(conv, { limit: 100 })) bounded(seen, row.id, SEEN_CAP);
   }
 
+  /**
+   * History handed over at pairing (`PairedDevice.history`): each message is
+   * kept by `message_id`, and the rows the hub lists render from it where
+   * this device has no slot.
+   */
+  async importHistory(messages: HistoryMessage[]): Promise<number> {
+    let n = 0;
+    for (const m of messages) {
+      await this.store.set(`hist/${m.message_id}`, JSON.stringify({ content: m.content, attachments: m.attachments }));
+      n++;
+    }
+    return n;
+  }
+
+  /**
+   * What this device can show of its conversations, for "Transfer message
+   * history" when pairing a new device (`approvePairing({ history })`). Pages
+   * through every direct conversation (or `convs`); a message this device
+   * cannot read is left out.
+   */
+  async exportHistory(convs?: string[]): Promise<HistoryMessage[]> {
+    const ids = convs ?? (await this.conversations()).map((c) => c.id);
+    const me = await this.me();
+    const out: HistoryMessage[] = [];
+    for (const conv of ids) {
+      let cursor: string | undefined;
+      for (;;) {
+        const rows = await this.rows(conv, { limit: 100, cursor });
+        if (!rows.length) break;
+        for (const row of rows) {
+          const m = await this.read(conv, row, me);
+          if (!m.content) continue;
+          const h: HistoryMessage = { conv_id: conv, message_id: m.id, sender: m.sender, created_at: m.createdAt, content: m.content.content };
+          if (m.content.attachments?.length) h.attachments = m.content.attachments;
+          out.push(h);
+        }
+        if (rows.length < 100) break;
+        cursor = rows.reduce((a, r) => (r.created_at < a.created_at ? r : a)).id;
+      }
+    }
+    return out;
+  }
+
   private async rows(conv: string, page: MessagesPage): Promise<Row[]> {
     const res = await this.client.rest.GET("/conversations/{conversation_id}/messages", {
       params: { path: { conversation_id: conv }, query: { limit: page.limit, cursor: page.cursor } },
@@ -450,6 +523,7 @@ export class Dms {
 
   private async read(conv: string, row: Row, me: string): Promise<DmMessage> {
     const encrypted = !!row.is_encrypted || !!row.encrypted_envelope;
+    const env = row.encrypted_envelope as Partial<DmEnvelopeV3> | null | undefined;
     let content: DmPlaintext | null = null;
     let error: WavvonError | null = null;
     try {
@@ -465,152 +539,144 @@ export class Dms {
       senderName: row.sender_name,
       createdAt: row.created_at,
       encrypted,
+      senderDeviceId: typeof env?.sender_device_id === "string" ? env.sender_device_id : null,
       content,
       error,
       deliveryFailed: !!row.delivery_failed,
     };
   }
 
+  private async stored(key: string): Promise<DmPlaintext | undefined> {
+    const raw = await this.store.get(key);
+    return raw === undefined ? undefined : decodeDmPlaintext(new TextEncoder().encode(raw));
+  }
+
   private async open(conv: string, row: Row, me: string, encrypted: boolean): Promise<DmPlaintext> {
     if (!encrypted) return { content: row.content ?? "", attachments: row.attachments?.length ? row.attachments : undefined };
     const s = sharedFor(this.store);
-    const hit = s.plain.get(row.id);
+    const hit = s.plain.get(row.id) ?? (await this.stored(`own/${row.id}`)) ?? (await this.stored(`rx/${row.id}`));
     if (hit) return hit;
-    if (row.sender === me) {
-      const own = await this.store.get(`own/${row.id}`);
-      if (own === undefined) {
-        const env = row.encrypted_envelope as DmEnvelope | null | undefined;
-        if (env?.v === 2) await this.locked(async () => this.otherDeviceWrote(conv, env, row.created_at));
-        throw new DmError("own_message", "sent from another device, or this store was cleared");
-      }
-      return decodeDmPlaintext(new TextEncoder().encode(own));
+    let plain: DmPlaintext;
+    try {
+      plain = await this.decrypt(conv, row, me);
+    } catch (e) {
+      // Sent before this device was linked: the history handed over at pairing has it.
+      const imported = await this.stored(`hist/${row.id}`);
+      if (imported) return imported;
+      throw e;
     }
-    const env = row.encrypted_envelope as DmEnvelope | null | undefined;
-    if (!env) throw new DmError("malformed", "the hub sent an encrypted message without its envelope");
-    const masterKey = `master/${row.sender}`;
-    const pinnedMaster = await this.store.get(masterKey);
-    if (!verifyDmEnvelope(conv, env, row.sender, pinnedMaster)) throw new DmError("not_signed_by_sender");
-    const certMaster = env.signer_cert?.master_pubkey;
-    if (certMaster && certMaster !== row.sender && pinnedMaster === undefined) await this.store.set(masterKey, certMaster);
-    const plain = await this.locked(async () => {
-      const bytes = env.v === 2 ? await this.openDr(conv, env, row.sender, row.created_at) : this.openV1(conv, env);
-      return decodeDmPlaintext(bytes);
-    });
     s.plain.set(row.id, plain);
     if (s.plain.size > PLAIN_CACHE) s.plain.delete(s.plain.keys().next().value as string);
+    // A ratchet message key is spent by its first read: keep the plaintext.
+    try {
+      await this.store.set(`rx/${row.id}`, JSON.stringify(plain));
+    } catch {
+      // the in-memory copy still serves this run
+    }
     return plain;
   }
 
-  private openV1(conv: string, env: DmEnvelope): Uint8Array {
-    let their: Uint8Array;
-    try {
-      their = hexToBytes(env.dh_pubkey_hex);
-    } catch {
-      throw new DmError("malformed", "dh_pubkey_hex");
+  private async decrypt(conv: string, row: Row, me: string): Promise<DmPlaintext> {
+    const env = row.encrypted_envelope as DmEnvelopeV3 | null | undefined;
+    if (!env) throw new DmError("malformed", "the hub sent an encrypted message without its envelope");
+    if (env.v !== 3) throw new DmError("malformed", "not an envelope v3");
+    if (env.message_id !== row.id || !verifyDmEnvelopeV3(conv, env, row.sender)) throw new DmError("not_signed_by_sender");
+    const own = await this.devices.ownKey();
+    if (row.sender === me && env.sender_device_id === own.deviceId) {
+      throw new DmError("not_for_this_device", "sent from this device, and its copy is gone");
     }
-    if (their.length !== 32) throw new DmError("malformed", "dh_pubkey_hex");
-    return openDmV1(this.dh()(their), conv, env.nonce_hex, env.ciphertext_hex);
-  }
-
-  private async drMeta(conv: string, hasCurrent: boolean): Promise<DrMeta> {
-    const meta = await this.load<DrMeta>(`dr-alt/${conv}`);
-    if (meta) return meta;
-    // A session from before this record existed: when it last carried a
-    // message is unknown, so it counts as now and nothing older displaces it.
-    const fresh: DrMeta = hasCurrent ? { last: Math.floor(Date.now() / 1000), alts: [] } : { alts: [] };
-    if (hasCurrent) await this.store.set(`dr-alt/${conv}`, JSON.stringify(fresh));
-    return fresh;
-  }
-
-  private async saveMeta(conv: string, meta: DrMeta): Promise<void> {
-    await this.store.set(`dr-alt/${conv}`, JSON.stringify(meta));
-  }
-
-  /** Our message at `at` went out on the current session. */
-  private async touch(conv: string, at: number): Promise<void> {
-    const meta = await this.drMeta(conv, true);
-    if (meta.last === undefined || at > meta.last) await this.saveMeta(conv, { ...meta, last: at });
-  }
-
-  /** `session` carried the newest message: it becomes the one we reply on. */
-  private async adopt(conv: string, session: DrSession, current: DrSession | undefined, alts: DrSession[], at: number): Promise<void> {
-    await this.store.set(`dr/${conv}`, JSON.stringify(session));
-    await this.saveMeta(conv, { last: at, alts: (current ? [current, ...alts] : alts).slice(0, ALT_CAP) });
+    const sender = await this.senderDevice(row.sender, me, env);
+    const slot = env.slots.find((x) => x.device_id === own.deviceId);
+    if (!slot) throw new DmError("not_for_this_device");
+    const k = await this.locked(() => this.openSlot(conv, own.deviceId, env.sender_device_id, sender.dh, slot));
+    let ct: Uint8Array, nonce: Uint8Array;
+    try {
+      ct = hexToBytes(env.body_ct_hex);
+      nonce = hexToBytes(env.body_nonce_hex);
+    } catch {
+      throw new DmError("malformed", "body hex");
+    }
+    return decodeDmPlaintext(dmV3BodyOpen(k, nonce, conv, env.message_id, ct));
   }
 
   /**
-   * The peer has moved on from the current session (another of our devices
-   * wrote, or they wrote on a session we do not hold): keep it readable but
-   * stop sending on it, so the next send starts a session they can open.
+   * The sending device's DM key: it must be a device of the master pinned for
+   * the sender, signed for by the key that signed the envelope, and not one
+   * whose key changed. A device that has left the list since is read from its pin.
    */
-  private async setAside(conv: string, current: DrSession, meta: DrMeta): Promise<void> {
-    if (!this.store.delete) return;
-    await this.saveMeta(conv, { ...meta, alts: [current, ...meta.alts].slice(0, ALT_CAP) });
-    await this.store.delete(`dr/${conv}`);
-  }
-
-  private async otherDeviceWrote(conv: string, env: DmEnvelope, at: number): Promise<void> {
-    const current = await this.load<DrSession>(`dr/${conv}`);
-    // Our own chain carries our current ratchet key: that is this device.
-    if (!current || env.dh_pubkey_hex === current.dhsPub) return;
-    const meta = await this.drMeta(conv, true);
-    if (meta.last === undefined || at > meta.last) await this.setAside(conv, current, meta);
-  }
-
-  private async openDr(conv: string, env: DmEnvelope, sender: string, at: number): Promise<Uint8Array> {
-    const key = `dr/${conv}`;
-    const current = await this.load<DrSession>(key);
-    const meta = await this.drMeta(conv, current !== undefined);
-    const newer = meta.last === undefined || at > meta.last;
-    let ct: Uint8Array;
+  private async senderDevice(sender: string, me: string, env: DmEnvelopeV3): Promise<{ dh: string }> {
+    let list: DeviceList | undefined;
     try {
-      ct = hexToBytes(env.ciphertext_hex);
-    } catch {
-      throw new DmError("malformed", "ciphertext_hex");
+      list = await this.devices.list(sender === me ? this.devices.ownMaster : sender);
+    } catch (e) {
+      if (e instanceof MasterChangedError) throw new DmError("master_changed", e.message);
+      if (!(e instanceof RecipientHasNoDevicesError)) throw e;
     }
-    const dhr = env.dh_pubkey_hex;
-    const index = env.message_index ?? -1;
-    const prev = env.prev_count ?? 0;
+    const master = list?.master ?? (sender === me ? this.devices.ownMaster : await this.store.get(`master/${sender}`));
+    if (!master) throw new DmError("unknown_device");
+    const signer = env.signer_cert?.subkey_pubkey ?? sender;
+    if (env.signer_cert && env.signer_cert.master_pubkey !== master) throw new DmError("master_changed", "the envelope is certified by another master");
+    const live = list?.devices.find((d) => d.record.device_id === env.sender_device_id);
+    if (live) {
+      if (live.blocked) throw new DmError("device_blocked", "the sending device's key changed");
+      if (live.record.signer_pubkey !== signer) throw new DmError("not_signed_by_sender", "signed by a key that is not the sending device's");
+      return { dh: live.record.dh_pubkey_hex };
+    }
+    const gone = list?.detached.find((d) => d.record.device_id === env.sender_device_id)?.record;
+    const pin = await this.devices.pinnedDevice(master, env.sender_device_id);
+    if (gone && (!pin || pin.dh === gone.dh_pubkey_hex) && gone.signer_pubkey === signer) return { dh: gone.dh_pubkey_hex };
+    if (pin && !pin.blocked && (pin.signer === undefined || pin.signer === signer)) return { dh: pin.dh };
+    throw new DmError("unknown_device");
+  }
+
+  private async openSlot(conv: string, mine: string, theirs: string, theirDh: string, slot: DmSlot): Promise<Uint8Array> {
+    const secret = await this.devices.ownSecret();
+    let keyCt: Uint8Array;
+    try {
+      keyCt = hexToBytes(slot.key_ct_hex);
+    } catch {
+      throw new DmError("malformed", "key_ct_hex");
+    }
+    const open = (mk: Uint8Array) => dmV3SlotOpen(mk, keyCt);
+    const sk = sessionKey(conv, mine, theirs);
+    const pk = prevKey(conv, mine, theirs);
+    const current = await this.load<DrSession>(sk);
+    const previous = await this.load<DrSession>(pk);
     let failure: DmError | undefined;
-    const attempt = (make: () => DrSession) => {
+    const attempt = (s: DrSession) => {
       try {
-        return drOpen(make(), dhr, index, prev, ct);
+        return drReceive(s, slot.dh_pubkey_hex, slot.message_index, slot.prev_count, open);
       } catch (e) {
         if (!(e instanceof DmError)) throw e;
         failure ??= e;
         return undefined;
       }
     };
-
     if (current) {
-      const opened = attempt(() => current);
-      if (opened) {
-        await this.store.set(key, JSON.stringify(opened.session));
-        if (newer) await this.saveMeta(conv, { ...meta, last: at });
-        return opened.plaintext;
+      const r = attempt(current);
+      if (r) {
+        await this.store.set(sk, JSON.stringify(r.session));
+        return r.value;
       }
     }
-    for (const [i, alt] of meta.alts.entries()) {
-      const opened = attempt(() => alt);
-      if (!opened) continue;
-      const rest = meta.alts.filter((_, j) => j !== i);
-      if (newer) await this.adopt(conv, opened.session, current, rest, at);
-      else await this.saveMeta(conv, { ...meta, alts: meta.alts.map((s, j) => (j === i ? opened.session : s)) });
-      return opened.plaintext;
-    }
-    // A chain that never took a DH ratchet step may be a fresh start from the
-    // static keys: the first message of a conversation, or of a device of the
-    // peer's that has no session yet. A key we already ratcheted onto is not.
-    if (prev === 0 && ![current, ...meta.alts].some((s) => s?.dhr === dhr)) {
-      const their = await peerDhKey(this.keyClient, this.store, sender);
-      const opened = attempt(() => drResponder(this.dh(), their, conv, dhr));
-      if (opened) {
-        if (newer) await this.adopt(conv, opened.session, current, meta.alts, at);
-        return opened.plaintext;
+    if (previous) {
+      const r = attempt(previous);
+      if (r) {
+        await this.store.set(pk, JSON.stringify(r.session));
+        return r.value;
       }
     }
-    // A newer message we cannot open was written on a session we do not hold.
-    if (current && newer) await this.setAside(conv, current, meta);
+    // A chain that never took a DH-ratchet step is a fresh start from the two
+    // device keys: the first message of this pair, or both sides starting at
+    // once, where the incoming session is adopted and ours kept for what is in flight.
+    if (slot.prev_count === 0 && current?.dhr !== slot.dh_pubkey_hex && previous?.dhr !== slot.dh_pubkey_hex) {
+      const r = attempt(drResponder(secret, hexToBytes(theirDh), conv, slot.dh_pubkey_hex));
+      if (r) {
+        if (current) await this.store.set(pk, JSON.stringify(current));
+        await this.store.set(sk, JSON.stringify(r.session));
+        return r.value;
+      }
+    }
     throw failure ?? new DmError("decryption_failed");
   }
 }

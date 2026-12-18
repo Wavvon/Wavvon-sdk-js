@@ -1,20 +1,22 @@
 // A program in a voice channel (sdk-voice.md). It does what the desktop and
 // web clients do: signalling rides a WebSocket of the room's own, the audio a
 // WebRTC data channel, and every packet is sealed with a per-sender key
-// wrapped to each listener's DH key.
+// wrapped to the device key each listener joined with.
 //
 // The SDK owns the mechanisms (key distribution and rotation, 20 ms pacing,
 // the replay watermark, the proximity rate limit). It decides nothing for the
-// program: mute, deafen, AFK moves and a changed DH key are events and calls.
+// program: mute, deafen, AFK moves and a changed device key are events and calls.
 
 import { gcm } from "@noble/ciphers/aes.js";
+import { x25519 } from "@noble/curves/ed25519.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8 } from "./bytes.js";
 import type { WavvonClient } from "./client.js";
-import { peerDhKey, publishDhKey, type DhPinStore, type DhSigner } from "./dh.js";
-import { DhKeyChangedError, DhKeyUnsignedError, RecipientHasNoKeyError, VoiceError } from "./errors.js";
+import type { Devices } from "./deviceKeys.js";
+import type { DeviceKeyRecord } from "./deviceWire.js";
+import { MasterChangedError, VoiceError } from "./errors.js";
 import type { ClientMessage, EventStream, WsEvent } from "./events.js";
 import { VoiceSealer, type SenderKey } from "./voiceSealer.js";
 import type { Link, VoiceTransport, VoiceTransportOption } from "./voiceTransport.js";
@@ -26,7 +28,7 @@ import type { VoicePins, WhisperTarget } from "./voiceOps.js";
 // Crypto (wire-format.md, "Voice key wrap" and "Voice packet seal")
 // ---------------------------------------------------------------------------
 
-const VOICE_KEY_INFO = utf8("wavvon/voice-key/v1");
+const VOICE_KEY_INFO = utf8("wavvon/voice-key/v2");
 const HEADER_LEN = 16;
 
 function u32be(n: number): Uint8Array {
@@ -41,7 +43,7 @@ function wrapKey(sharedSecret: Uint8Array, channelId: string): Uint8Array {
   return hkdf(sha256, sharedSecret, utf8(channelId), VOICE_KEY_INFO, 32);
 }
 
-/** `sharedSecret` is X25519(own DH secret, recipient DH public key): `identity.dh(peer)`. */
+/** `sharedSecret` is X25519(own device DM secret, the other device's DM public key). */
 export function voiceKeyWrap(
   sharedSecret: Uint8Array,
   channelId: string,
@@ -90,6 +92,8 @@ export interface Participant {
   publicKey: string;
   senderId: number;
   displayName?: string;
+  /** The device this participant joined with; absent for a keyless join (nothing is wrapped to it). */
+  deviceId?: string;
 }
 
 export interface Zone {
@@ -209,7 +213,18 @@ function participant(v: unknown): Participant | undefined {
   const r = (v ?? {}) as Raw;
   const senderId = u16(r.sender_id);
   if (typeof r.public_key !== "string" || senderId === undefined) return undefined;
-  return { publicKey: r.public_key, senderId, displayName: typeof r.display_name === "string" ? r.display_name : undefined };
+  const rec = r.device_record as DeviceKeyRecord | undefined;
+  return {
+    publicKey: r.public_key,
+    senderId,
+    displayName: typeof r.display_name === "string" ? r.display_name : undefined,
+    deviceId: typeof rec?.device_id === "string" ? rec.device_id : undefined,
+  };
+}
+
+function recordOf(v: unknown): DeviceKeyRecord | undefined {
+  const rec = ((v ?? {}) as Raw).device_record;
+  return rec && typeof rec === "object" ? (rec as DeviceKeyRecord) : undefined;
 }
 
 function zone(v: unknown): Zone | undefined {
@@ -220,8 +235,7 @@ function zone(v: unknown): Zone | undefined {
   return { zoneId: r.zone_id, name: str(r, "name"), coordinateSystem: str(r, "coordinate_system"), attenuation: r.attenuation, positions };
 }
 
-const isPerPeer = (e: unknown) =>
-  e instanceof RecipientHasNoKeyError || e instanceof DhKeyChangedError || e instanceof DhKeyUnsignedError;
+
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -234,8 +248,6 @@ export interface JoinVoiceOptions {
   stream?: EventStream;
   /** `"auto"` (default): the browser's RTCPeerConnection when there is one, werift otherwise. */
   transport?: VoiceTransportOption;
-  /** Signs the DH key record; see `publishDhKey`. A paired device seated under its master passes the master. */
-  publishAs?: DhSigner;
   /**
    * `"main"` (default): `sendOpus` seals and sends here. `"worker"`: the app
    * seals in a Worker with `VoiceSealer` (`@wavvon/sdk/voice-sealer`) and
@@ -259,25 +271,27 @@ export interface JoinVoiceOptions {
 }
 
 /**
- * Publishes the DH key, joins the channel's voice room and opens the audio
- * session. One room per client: the hub allows one per identity.
+ * Publishes the device record, joins the channel's voice room with it and
+ * opens the audio session. One room per client: the hub allows one per
+ * identity. `devices` is the program's device layer (its home hub's).
  */
 export async function joinVoice(
   client: WavvonClient,
   channelId: string,
-  pins: DhPinStore,
+  devices: Devices,
   opts: JoinVoiceOptions = {},
 ): Promise<Voice> {
   await client.requireCapability("channels.voice");
   // Voice transport v3: a hub without it speaks only WebTransport.
   await client.requireCapability("voice.webrtc");
-  if (!client.identity.dh) throw new TypeError("this Identity has no DH key; build it with identityFromSeed");
-  // Without a published key nobody wraps a voice key to this program and it
-  // cannot unwrap theirs: it would be deaf and mute.
-  await publishDhKey(client, { as: opts.publishAs });
+  // Keys are wrapped to the device that joined; a hub without it cannot host an updated client.
+  await client.requireCapability("voice.devicekeys");
+  // Without a record nobody wraps a voice key to this program and it cannot
+  // unwrap theirs: it would be deaf and mute.
+  const record = await devices.ensurePublished();
   // The hub ties the room to the connection: the room's own socket unless the
   // program lends its main one.
-  const voice = new Voice(client, opts.stream ?? client.connect(), channelId, pins, {
+  const voice = new Voice(client, opts.stream ?? client.connect(), channelId, devices, record, {
     ownsStream: !opts.stream,
     transport: resolveTransport(opts.transport),
     sendFrom: opts.sendFrom,
@@ -297,7 +311,13 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   private me: string;
   private readonly inbox = new Queue<WsEvent>();
   private readonly out = new Queue<VoiceEvent>();
-  private readonly dhCache = new Map<string, Uint8Array>();
+  /** The record each participant joined with, by pubkey; roster updates do not carry it. */
+  private readonly records = new Map<string, DeviceKeyRecord>();
+  /** Checked records, by `pubkey/device_id`: the shared secret, or why the peer is skipped. */
+  private readonly checked = new Map<string, Uint8Array | string>();
+  /** Requests and bundles that came before the record they need. */
+  private readonly waiting = new Map<string, Raw[]>();
+  private secret: Uint8Array | undefined;
   private _channelId: string;
   private _senderId = 0;
   private inRoom = false;
@@ -329,7 +349,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     private readonly client: WavvonClient,
     private readonly stream: EventStream,
     channelId: string,
-    private readonly pins: DhPinStore,
+    private readonly devices: Devices,
+    private readonly record: DeviceKeyRecord,
     opts: { ownsStream?: boolean; transport?: VoiceTransport; sendFrom?: "main" | "worker"; onChannel?: (channel: RTCDataChannel) => boolean } = {},
   ) {
     this.me = client.canonicalPubkey ?? client.identity.publicKey;
@@ -645,7 +666,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
    * False when, on a rejoin (`again`), the socket dropped once more.
    */
   private async establish(channelId: string, again = false): Promise<boolean> {
-    this.stream.send({ type: "voice_join", channel_id: channelId });
+    this.secret ??= await this.devices.ownSecret();
+    this.stream.send({ type: "voice_join", channel_id: channelId, device_record: this.record });
     let joined: Raw;
     for (;;) {
       const ev = await this.inbox.next(STEP_TIMEOUT_MS);
@@ -709,6 +731,15 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     // A hub without `voice.talk` omits the field; absence is not "muted".
     this._maySpeak = joined.may_speak !== false;
     this.rosterMap = new Map(participants.map((p) => [p.senderId, p]));
+    this.records.clear();
+    this.checked.clear();
+    this.waiting.clear();
+    if (Array.isArray(joined.participants)) {
+      for (const raw of joined.participants as Raw[]) {
+        const rec = recordOf(raw);
+        if (rec && typeof raw.public_key === "string") this.records.set(raw.public_key, rec);
+      }
+    }
     this.remote.clear();
     this.marks.clear();
     this.sealer.resetPacing();
@@ -721,44 +752,72 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     return true;
   }
 
-  /** A peer's DH key, looked up once per room: it is pinned, so a second answer would be the same or a refusal. */
-  private async dhFor(pubkey: string): Promise<Uint8Array> {
-    let k = this.dhCache.get(pubkey);
-    if (!k) {
-      k = await peerDhKey(this.client, this.pins, pubkey);
-      this.dhCache.set(pubkey, k);
+  /**
+   * The X25519 secret shared with the device `pubkey` joined with, after its
+   * record is verified against the master pinned for `pubkey` and the key
+   * pinned for that device. A string says why the peer is skipped.
+   */
+  private async sharedWith(pubkey: string, deviceId?: string): Promise<Uint8Array | string | undefined> {
+    const rec = this.records.get(pubkey);
+    if (!rec) return undefined;
+    if (deviceId !== undefined && rec.device_id !== deviceId) return "the bundle names another device than the one that joined";
+    const tag = `${pubkey}/${rec.device_id}`;
+    let out = this.checked.get(tag);
+    if (out === undefined) {
+      try {
+        const state = await this.devices.checkPresented(pubkey, rec);
+        out = state === "ok" ? x25519.getSharedSecret(this.secret!, hexToBytes(rec.dh_pubkey_hex)) : "the device's key changed since it was pinned";
+      } catch (e) {
+        if (e instanceof MasterChangedError) out = e.message;
+        else if (e instanceof TypeError) out = "the device record does not verify";
+        else throw e;
+      }
+      this.checked.set(tag, out);
     }
-    return k;
+    return out;
   }
 
-  /** Wraps the current sender key to each of `to` and sends one offer. A peer without a usable DH key is skipped and reported. */
+  /** Wraps the current sender key to the device each of `to` joined with and sends one offer. A keyless or changed peer is skipped. */
   private async offerTo(to: string[]) {
     if (!to.length) return;
     const channel = this._channelId;
     const { key, salt, keyId } = this.own;
-    const bundles: { recipient_pubkey: string; ciphertext_hex: string; nonce_hex: string }[] = [];
+    const bundles: { recipient_pubkey: string; recipient_device_id: string; ciphertext_hex: string; nonce_hex: string }[] = [];
     for (const pubkey of to) {
-      let dh: Uint8Array;
+      let shared: Uint8Array | string | undefined;
       try {
-        dh = await this.dhFor(pubkey);
+        shared = await this.sharedWith(pubkey);
       } catch (e) {
-        if (isPerPeer(e)) {
-          this.emit({ type: "key_skipped", publicKey: pubkey, reason: (e as Error).message });
-          continue;
-        }
         this.fail(e);
         return;
       }
+      if (shared === undefined) continue;
+      if (typeof shared === "string") {
+        this.emit({ type: "key_skipped", publicKey: pubkey, reason: shared });
+        continue;
+      }
       const nonce = randomBytes(12);
-      const ct = voiceKeyWrap(this.client.identity.dh!(dh), channel, key, salt, keyId, nonce);
-      bundles.push({ recipient_pubkey: pubkey, ciphertext_hex: bytesToHex(ct), nonce_hex: bytesToHex(nonce) });
+      const ct = voiceKeyWrap(shared, channel, key, salt, keyId, nonce);
+      bundles.push({
+        recipient_pubkey: pubkey,
+        recipient_device_id: this.records.get(pubkey)!.device_id,
+        ciphertext_hex: bytesToHex(ct),
+        nonce_hex: bytesToHex(nonce),
+      });
     }
     if (bundles.length && !this.stopped) this.trySend({ type: "voice_key_offer", channel_id: channel, bundles });
+  }
+
+  private wait(pubkey: string, raw: Raw) {
+    const list = this.waiting.get(pubkey) ?? [];
+    list.push(raw);
+    this.waiting.set(pubkey, list.slice(-8));
   }
 
   private async unwrap(raw: Raw) {
     const from = str(raw, "from_pubkey");
     const channel = this._channelId;
+    if (str(raw, "recipient_device_id") !== this.record.device_id) return;
     let ct: Uint8Array, nonce: Uint8Array;
     try {
       ct = hexToBytes(str(raw, "ciphertext_hex"));
@@ -767,17 +826,24 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       return;
     }
     if (nonce.length !== 12) return;
-    let dh: Uint8Array;
+    let shared: Uint8Array | string | undefined;
     try {
-      dh = await this.dhFor(from);
+      shared = await this.sharedWith(from, str(raw, "sender_device_id"));
     } catch (e) {
-      if (isPerPeer(e)) this.emit({ type: "key_skipped", publicKey: from, reason: (e as Error).message });
-      else this.fail(e);
+      this.fail(e);
+      return;
+    }
+    if (shared === undefined) {
+      this.wait(from, raw);
+      return;
+    }
+    if (typeof shared === "string") {
+      this.emit({ type: "key_skipped", publicKey: from, reason: shared });
       return;
     }
     let k: ReturnType<typeof voiceKeyUnwrap>;
     try {
-      k = voiceKeyUnwrap(this.client.identity.dh!(dh), channel, ct, nonce);
+      k = voiceKeyUnwrap(shared, channel, ct, nonce);
     } catch {
       // A bundle that does not open is dropped: there is no key to use.
       return;
@@ -807,6 +873,15 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     switch (rawType) {
       case "voice_participant_joined": {
         const p = participant(raw.participant);
+        const rec = recordOf(raw.participant);
+        if (p && rec) {
+          this.records.set(p.publicKey, rec);
+          for (const r of this.waiting.get(p.publicKey) ?? []) {
+            if (r.type === "voice_key_request") void this.offerTo([p.publicKey]);
+            else void this.unwrap(r);
+          }
+          this.waiting.delete(p.publicKey);
+        }
         if (p) {
           this.rosterMap.set(p.senderId, p);
           this.emit({ type: "roster", participants: this.roster() });
@@ -821,6 +896,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
           for (const m of [...this.marks.keys()]) if (m.startsWith(`${p.senderId}/`)) this.marks.delete(m);
         }
         for (const r of [...this.remote.keys()]) if (r.startsWith(`${left}/`)) this.remote.delete(r);
+        this.records.delete(left);
+        this.waiting.delete(left);
         // Whoever left kept the key: a new one for the rest.
         this.newKey();
         this.emit({ type: "roster", participants: this.roster() });
@@ -840,7 +917,9 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         const newcomer = str(raw, "new_pubkey");
         const id = u16(raw.new_sender_id);
         if (id !== undefined && !this.rosterMap.has(id)) this.rosterMap.set(id, { publicKey: newcomer, senderId: id });
-        if (newcomer !== this.me) void this.offerTo([newcomer]);
+        if (newcomer === this.me || typeof raw.new_device_id !== "string") break;
+        if (this.records.get(newcomer)?.device_id === raw.new_device_id) void this.offerTo([newcomer]);
+        else this.wait(newcomer, { ...raw, type: "voice_key_request" });
         break;
       }
       case "voice_key_received": {

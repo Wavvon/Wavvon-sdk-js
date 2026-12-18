@@ -32,7 +32,9 @@ function fakeHub() {
   const state = {
     offer: undefined as { pairing_token: string; expires_at: number } | undefined,
     claim: undefined as { subkey_pubkey: string; device_label: string } | undefined,
-    complete: undefined as { cert: SubkeyCert; wrapped_blob_key_hex: string; wrapped_dh_seed_hex?: string } | undefined,
+    complete: undefined as { cert: SubkeyCert; wrapped_blob_key_hex: string; wrapped_history_key_hex?: string; history_sha256?: string } | undefined,
+    history: new Map<string, Uint8Array>(),
+    tamper: false,
     certs: [] as SubkeyCert[],
     sessionKey: "",
     revocations: [] as unknown[],
@@ -42,6 +44,18 @@ function fakeHub() {
     const req = input instanceof Request ? input : new Request(String(input), init);
     const url = new URL(req.url);
     const path = url.pathname;
+    const hist = path.match(/^\/identity\/pairing\/history\/(.+)$/);
+    if (hist && req.method === "POST") {
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      if (state.tamper) bytes[bytes.length - 1]! ^= 1;
+      state.history.set(hist[1]!, bytes);
+      return new Response(null, { status: 204 });
+    }
+    if (hist) {
+      const bytes = state.history.get(hist[1]!);
+      state.history.delete(hist[1]!);
+      return bytes ? new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "Content-Type": "application/octet-stream" } }) : new Response("gone", { status: 404 });
+    }
     const raw = input instanceof Request ? await req.clone().text() : init?.body;
     const body = raw ? JSON.parse(String(raw)) : undefined;
     init = { method: req.method };
@@ -95,6 +109,29 @@ function fakeHub() {
 }
 
 describe("pairing, both sides", () => {
+  it.each([false, true])("transfers the message history, checked against its hash (tampered: %s)", async (tamper) => {
+    const { state, fetchImpl } = fakeHub();
+    state.tamper = tamper;
+    const entropy = "12".repeat(32);
+    const host = await createPairingOffer(HUB, entropy, { fetch: fetchImpl });
+    const claimed = await claimPairing(parsePairingCode(host.code), "phone", { fetch: fetchImpl });
+    const seen = await awaitPairingClaim(host, { ...noWait, fetch: fetchImpl });
+    const history = [
+      { conv_id: "c1", message_id: "m1", sender: "aa", created_at: 1, content: "hello" },
+      { conv_id: "c1", message_id: "m2", sender: "bb", created_at: 2, content: "with file", attachments: [{ name: "f.txt", mime: "text/plain", data_b64: "eA==" }] },
+    ];
+    await approvePairing(host, entropy, seen, { fetch: fetchImpl, blobKey: new Uint8Array(32), history, includeAttachments: false });
+    expect(state.complete?.history_sha256).toMatch(/^[0-9a-f]{64}$/);
+    const paired = await awaitPairingComplete(claimed, { ...noWait, fetch: fetchImpl });
+    expect(state.history.size).toBe(0);
+    if (tamper) {
+      expect(paired.history).toBeUndefined();
+      expect(paired.historyError?.message).toMatch(/hash/);
+    } else {
+      expect(paired.history).toEqual([history[0], { ...history[1], attachments: undefined }].map((m) => JSON.parse(JSON.stringify(m))));
+    }
+  });
+
   it("hands a new device the master's cert and the canonical DH scalar", async () => {
     const { state, fetchImpl } = fakeHub();
     const entropy = "11".repeat(32);
@@ -118,7 +155,7 @@ describe("pairing, both sides", () => {
     expect(paired.blobKey).toEqual(blobKey);
     const id = paired.identity();
     expect(id.subkeyCert).toBe(paired.cert);
-    expect(id.dhPublicKey).toBe(identityFromSeed(entropy).dhPublicKey);
+    expect(id.publicKey).toBe(claimed.subkeyPubkey);
     expect(state.posted.map((p) => p.path)).toEqual([
       "/identity/pairing/offer",
       "/identity/pairing/claim",

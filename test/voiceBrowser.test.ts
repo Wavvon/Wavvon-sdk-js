@@ -76,6 +76,9 @@ class FakePeer extends EventTarget {
   }
 }
 
+const stubDevices = { ownSecret: async () => new Uint8Array(32).fill(7), checkPresented: async () => "ok" } as unknown as import("../src/deviceKeys.js").Devices;
+const stubRecord = { device_id: "ab".repeat(16) } as import("../src/deviceWire.js").DeviceKeyRecord;
+
 const fakeTransport = () => browserTransport(FakePeer as never);
 
 afterEach(() => vi.unstubAllGlobals());
@@ -177,7 +180,7 @@ async function joined() {
   const stream = new FakeStream();
   const me = identityFromSeed("0a".repeat(32));
   const client = { identity: me, canonicalPubkey: me.publicKey, rest: {} } as unknown as WavvonClient;
-  const voice = new Voice(client, stream as unknown as EventStream, "ch1", new Map(), {
+  const voice = new Voice(client, stream as unknown as EventStream, "ch1", stubDevices, stubRecord, {
     ownsStream: false,
     transport: fakeTransport(),
   });
@@ -248,7 +251,7 @@ describe("Voice on a lent socket", () => {
     const stream = new FakeStream();
     const me = identityFromSeed("0a".repeat(32));
     const client = { identity: me, canonicalPubkey: me.publicKey, rest } as unknown as WavvonClient;
-    const voice = new Voice(client, stream as unknown as EventStream, "ch1", new Map(), { ownsStream: false, transport: fakeTransport() });
+    const voice = new Voice(client, stream as unknown as EventStream, "ch1", stubDevices, stubRecord, { ownsStream: false, transport: fakeTransport() });
     await voice.start();
     await voice.raiseHand();
     await voice.lowerHand();
@@ -315,7 +318,7 @@ describe("Voice sendFrom worker", () => {
     const stream = new FakeStream();
     const me = identityFromSeed("0a".repeat(32));
     const client = { identity: me, canonicalPubkey: me.publicKey, rest: {} } as unknown as WavvonClient;
-    const voice = new Voice(client, stream as unknown as EventStream, "ch1", new Map(), {
+    const voice = new Voice(client, stream as unknown as EventStream, "ch1", stubDevices, stubRecord, {
       ownsStream: false,
       transport: fakeTransport(),
       sendFrom: "worker",

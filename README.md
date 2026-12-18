@@ -82,7 +82,7 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 | Client listing, and a `wavvon publish` command | `publishClientListing`, `unpublishClientListing`, `npx @wavvon/sdk publish` |
 | Mini-app host | `EventStream.announceApp`, `dismissApp`, `sendMiniAppMessage` |
 | Voice: join a room, send and receive end-to-end encrypted Opus | `client.joinVoice(channelId)` -> `Voice` |
-| DH key publish, verified and pinned peer keys | `publishDhKey`, `peerDhKey`, `acceptDhKey` |
+| Multi-device E2E DMs: one key per device, verified device lists, notices | `client.devices()` -> `Devices`, `client.dms()` -> `Dms` |
 
 ## Building a full client
 
@@ -91,7 +91,8 @@ Besides programs, the SDK carries what a user-facing client needs from the login
 ```js
 const client = new WavvonClient({
   hubUrl,
-  identity: deviceIdentity({ seed, subkeyCert, dhScalar }), // a paired device; or seed: for an ordinary identity
+  identity: deviceIdentity({ seed, subkeyCert }),           // a paired device; or seed: for an ordinary identity
+  keyStore,                                                // persisted: this install's device DM key, pins and sessions
   hubPublicKey,                                            // follow an endorsed key rotation, refuse a stranger
   session: stored,                                         // adopt a stored token: no login until it dies
   capabilities: storedCaps,                                // /info capabilities already read: no /info until hub_updated
@@ -209,13 +210,38 @@ your hub, logs in at the owning hub as a voice-only visitor on a socket of its
 own, and returns a `Voice` for that room. Both hubs need `voice.alliance`.
 
 The SDK owns key distribution and rotation, pacing, the replay watermark and
-the position rate limit; mute, deafen, moves and a changed DH key are the
+the position rate limit; mute, deafen, moves and a changed device key are the
 program's to decide (`setMuted`, `setDeafened`, `move_requested`,
 `key_skipped`). Only 20 ms Opus packets are accepted: there is no PCM
-encoder, so bring your own (or pass through an Ogg Opus source). Peer DH keys
-are pinned in memory; pass `dhPins` (anything with `get` and `set`) to keep
-them across restarts. The design is
+encoder, so bring your own (or pass through an Ogg Opus source). Sender keys
+are wrapped to the device key each listener joined with, checked against the
+pins in the client's `keyStore` (in memory unless you pass one). The design is
 [sdk-voice.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk-voice.md).
+
+## Direct messages
+
+Every device of a user reads and writes every conversation. Each install holds
+its own random X25519 device key in the client's `keyStore` (persist it, or the
+program is a new device on every start):
+
+```ts
+const client = new WavvonClient({ hubUrl, identity, keyStore: myStore });
+await client.devices().start(client.connect()); // publish on every home hub, report use daily, follow dm_devices_changed
+client.devices().onEvent((e) => {});            // device_added, device_key_changed, master_changed, device_detached, ...
+await client.devices().setIdleDays(30);         // 7, 30, 90 (default), 180, 365, or 0 for never
+
+const dms = client.dms();
+const conv = await dms.createConversation(peerPubkey);
+await dms.sendText(conv.id, "hi");              // sealed once, one slot per device of both users
+for (const m of await dms.messages(conv.id)) console.log(m.content?.content ?? m.error?.kind);
+```
+
+A device whose key changed is left out until `acceptDeviceKey`; a peer whose
+devices name another master blocks the conversation until `acceptMaster`.
+`send` never falls back to plaintext. Pairing can hand the new device the
+history (`approvePairing({ history: await dms.exportHistory() })`, then
+`dms.importHistory(paired.history)`). The design is
+[multi-device-dms.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/multi-device-dms.md).
 
 ## Screen share and camera
 

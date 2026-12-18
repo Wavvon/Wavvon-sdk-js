@@ -1,4 +1,5 @@
 import type { components } from "./generated/schema.js";
+import type { DeviceKeyRecord } from "./deviceWire.js";
 import { HubError } from "./errors.js";
 import { pushSample, rttStats, type RttStats } from "./connectionStats.js";
 import { backoffDelay, type RetryOptions } from "./retry.js";
@@ -41,6 +42,8 @@ export interface VoiceParticipantInfo {
   visiting_from?: string;
   muted?: boolean;
   deafened?: boolean;
+  /** The record this participant joined with, verified by the hub; peers wrap the voice key to it. Absent for a keyless join. */
+  device_record?: DeviceKeyRecord;
 }
 
 export interface VoiceRosterEntry {
@@ -76,6 +79,8 @@ export interface HubStreamInfo {
 
 export interface VoiceKeyBundle {
   recipient_pubkey: string;
+  /** The device the key is wrapped to: the one the recipient joined with. */
+  recipient_device_id: string;
   ciphertext_hex: string;
   nonce_hex: string;
 }
@@ -95,6 +100,8 @@ export type KnownEvent =
   | { type: "dm"; conversation_id: string; sender: string; sender_name: string | null; content: string; timestamp: number }
   | { type: "dm_typing"; conversation_id: string; sender: string; sender_name: string | null; typing: boolean }
   | { type: "dm_member_changed"; conversation_id: string; added: string[]; removed: string[] }
+  /** A master's list of device DM keys changed: refetch it. */
+  | { type: "dm_devices_changed"; master: string }
   | { type: "forum_event"; channel_id: string; event: Record<string, unknown> }
   | { type: "poll_vote_updated"; channel_id: string; poll_id: string; totals: Record<string, number> }
   | {
@@ -145,10 +152,12 @@ export type KnownEvent =
       channel_id: string;
       from_sender_id: number;
       from_pubkey: string;
+      sender_device_id: string;
+      recipient_device_id: string;
       ciphertext_hex: string;
       nonce_hex: string;
     }
-  | { type: "voice_key_request"; channel_id: string; new_sender_id: number; new_pubkey: string }
+  | { type: "voice_key_request"; channel_id: string; new_sender_id: number; new_pubkey: string; new_device_id?: string }
   | {
       type: "voice_move";
       target_channel_id: string;
@@ -230,6 +239,7 @@ const KNOWN_TYPES = new Set<string>([
   "dm",
   "dm_typing",
   "dm_member_changed",
+  "dm_devices_changed",
   "forum_event",
   "poll_vote_updated",
   "soundboard_played",
@@ -313,7 +323,7 @@ export type ClientMessage =
   | { type: "app_join"; app_id: string; channel_id: string }
   | { type: "app_dismiss"; channel_id: string }
   | { type: "mini_app_message"; app_id: string; channel_id: string; payload: string; to_pubkey?: string }
-  | { type: "voice_join"; channel_id: string }
+  | { type: "voice_join"; channel_id: string; device_record?: DeviceKeyRecord }
   | { type: "voice_leave"; channel_id: string }
   | { type: "voice_watch"; channel_id: string }
   | { type: "voice_unwatch" }

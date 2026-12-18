@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { Voice, type EventStream, type VoiceEvent, type VoiceTransport, type WavvonClient } from "../src/index.js";
-import type { DhPinStore } from "../src/dh.js";
+import type { Devices } from "../src/deviceKeys.js";
+import type { DeviceKeyRecord } from "../src/deviceWire.js";
 
 type Frame = Record<string, unknown>;
 
@@ -36,7 +37,8 @@ function fakeTransport() {
 }
 
 const client = { canonicalPubkey: "me", identity: { publicKey: "me" } } as unknown as WavvonClient;
-const pins = {} as DhPinStore;
+const devices = { ownSecret: async () => new Uint8Array(32).fill(7), checkPresented: async () => "ok" } as unknown as Devices;
+const record = { device_id: "ab".repeat(16) } as DeviceKeyRecord;
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
 async function until(sent: Frame[], type: string, count: number) {
@@ -53,7 +55,7 @@ afterEach(() => {
 async function joined() {
   const s = fakeStream();
   const t = fakeTransport();
-  const voice = new Voice(client, s.stream, "room", pins, { ownsStream: false, transport: t.transport });
+  const voice = new Voice(client, s.stream, "room", devices, record, { ownsStream: false, transport: t.transport });
   rooms.push(voice);
   const started = voice.start();
   await until(s.sent, "voice_join", 1);

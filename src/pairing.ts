@@ -15,8 +15,9 @@ import {
   type PairingOffer,
   type PairingStatus,
 } from "./identityWire.js";
-import { unwrapBlobKey, unwrapDhScalar, wrapBlobKey } from "./ecies.js";
-import { dhScalarFromSeed, masterSeedFromEntropy } from "./master.js";
+import { unwrapBlobKey, wrapBlobKey } from "./ecies.js";
+import { downloadHistory, openHistory, sealHistory, uploadHistory, type HistoryMessage } from "./history.js";
+import { masterSeedFromEntropy } from "./master.js";
 
 // multi-device.md. All calls go to an explicit hub and carry no session: the
 // offer and the claim carry their own signatures and the token gates the rest.
@@ -148,13 +149,21 @@ export interface ApprovePairingOptions extends HubCallOptions {
   now?: number;
   /** A prefs-blob key (`derivePrefsBlobKey`) to hand over too; otherwise the new device starts fresh. */
   blobKey?: Uint8Array;
+  /**
+   * "Transfer message history?": what this device can show of every
+   * conversation, sealed and handed to the new device through the hub. Omit
+   * to send none.
+   */
+  history?: HistoryMessage[];
+  /** Keep attachments in the history bundle. Default true; drop them when the bundle would be too large. */
+  includeAttachments?: boolean;
 }
 
 /**
  * Existing device, step 3, after the user has matched the fingerprints:
- * issues the new device a master-signed cert and wraps the canonical DM DH
- * scalar for it, so it can agree on DM keys as the canonical identity without
- * ever holding a signing seed. Returns the cert.
+ * issues the new device a master-signed cert and, when asked, uploads the
+ * message history sealed under a fresh key wrapped for the new device. The
+ * new device makes its own DM key. Returns the cert.
  */
 export async function approvePairing(
   host: PairingHost,
@@ -170,13 +179,19 @@ export async function approvePairing(
     notAfter: null,
     fallbackHubs: [host.hubUrl],
   });
+  let history: { wrapped_history_key_hex: string; history_sha256: string } | undefined;
+  if (opts.history) {
+    const sealed = await sealHistory(opts.history, { includeAttachments: opts.includeAttachments });
+    await uploadHistory(host.hubUrl, host.offer.pairing_token, sealed.bundle, opts);
+    history = { wrapped_history_key_hex: wrapBlobKey(sealed.key, claim.subkeyPubkey), history_sha256: sealed.sha256 };
+  }
   await postPairingComplete(
     host.hubUrl,
     {
       pairing_token: host.offer.pairing_token,
       cert,
       wrapped_blob_key_hex: opts.blobKey ? wrapBlobKey(opts.blobKey, claim.subkeyPubkey) : "",
-      wrapped_dh_seed_hex: wrapBlobKey(dhScalarFromSeed(seedBytes(entropy)), claim.subkeyPubkey),
+      ...history,
     },
     opts,
   );
@@ -240,11 +255,16 @@ export async function claimPairing(
 export interface PairedDevice {
   subkeySeed: string;
   cert: SubkeyCert;
-  /** The canonical identity's DH scalar, hex; absent when the hub or the other device predates the wrap, or it did not open. */
-  dhScalar?: string;
   /** The prefs-blob key, when the other device handed it over. */
   blobKey?: Uint8Array;
-  /** A login-ready Identity: the device key, presenting the cert, with the DH scalar when there is one. */
+  /**
+   * The message history the other device sent, checked against its hash:
+   * import it by `message_id` (`Dms.importHistory`). Absent when none was sent.
+   */
+  history?: HistoryMessage[];
+  /** Why history that was sent could not be read; pairing still stands. */
+  historyError?: Error;
+  /** A login-ready Identity: the device key, presenting the cert. */
   identity(): Identity;
 }
 
@@ -265,14 +285,6 @@ export async function awaitPairingComplete(claimed: ClaimedPairing, opts: Pairin
   ) {
     throw new PairingError("wrong_identity");
   }
-  let dhScalar: string | undefined;
-  if (s.wrapped_dh_seed_hex) {
-    try {
-      dhScalar = unwrapDhScalar(s.wrapped_dh_seed_hex, claimed.subkeySeed);
-    } catch {
-      // a missing or corrupt wrap degrades this device to "no DH key"; pairing still stands
-    }
-  }
   let blobKey: Uint8Array | undefined;
   if (s.wrapped_blob_key_hex) {
     try {
@@ -281,11 +293,24 @@ export async function awaitPairingComplete(claimed: ClaimedPairing, opts: Pairin
       // same: a device without the prefs key starts its prefs fresh
     }
   }
+  let history: HistoryMessage[] | undefined;
+  let historyError: Error | undefined;
+  if (s.wrapped_history_key_hex && s.history_sha256) {
+    try {
+      const key = unwrapBlobKey(s.wrapped_history_key_hex, claimed.subkeySeed);
+      const bundle = await downloadHistory(claimed.hubUrl, claimed.offer.pairing_token, opts);
+      if (bundle) history = await openHistory(bundle, key, s.history_sha256);
+      else historyError = new Error("the history bundle was already downloaded or has expired");
+    } catch (e) {
+      historyError = e instanceof Error ? e : new Error(String(e));
+    }
+  }
   return {
     subkeySeed: claimed.subkeySeed,
     cert,
-    dhScalar,
     blobKey,
-    identity: () => deviceIdentity({ seed: claimed.subkeySeed, subkeyCert: cert, dhScalar }),
+    history,
+    historyError,
+    identity: () => deviceIdentity({ seed: claimed.subkeySeed, subkeyCert: cert }),
   };
 }

@@ -1,12 +1,17 @@
-import { ed25519 } from "@noble/curves/ed25519.js";
-import { bytesToHex, concatBytes, hexToBytes, seedBytes, u64le, utf8, writeStr, writeStrVec } from "./bytes.js";
+import { concatBytes, u64le, utf8, writeStr, writeStrVec } from "./bytes.js";
+import { signHex, signedRecordHash, type ControlChain, type Signer } from "./control.js";
+import { getControlChain } from "./controlRest.js";
 import { HubError } from "./errors.js";
-import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
-import { masterSeedFromEntropy } from "./master.js";
+import { hubCall, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 
-/** The hubs an identity designated as home, signed by its master (home-hub.md, "The designation"). */
+/**
+ * The hubs the user chose as home, ordered by preference, signed by the
+ * controller key (home-hub.md). An identity has none until the user or the
+ * program picks them: nothing here designates a hub by itself.
+ */
 export interface HomeHubList {
-  master_pubkey: string;
+  identity_id: string;
+  control_seq: number;
   hubs: string[];
   issued_at: number;
   /** Strictly increasing; a consumer rejects a lower one than it has seen. */
@@ -14,72 +19,53 @@ export interface HomeHubList {
   signature: string;
 }
 
-export function homeHubListSigningBytes(masterPubkey: string, hubs: string[], issuedAt: number, sequence: number): Uint8Array {
+export function homeHubListSigningBytes(l: Omit<HomeHubList, "signature">): Uint8Array {
   return concatBytes(
-    utf8("wavvon/home-hub-list/v1\0"),
-    writeStr(masterPubkey),
-    writeStrVec(hubs),
-    u64le(BigInt(issuedAt)),
-    u64le(BigInt(sequence)),
+    utf8("wavvon/home-hub-list/v2\0"),
+    writeStr(l.identity_id),
+    u64le(BigInt(l.control_seq)),
+    writeStrVec(l.hubs),
+    u64le(BigInt(l.issued_at)),
+    u64le(BigInt(l.sequence)),
   );
 }
 
-/** A master-signed HomeHubList ready to publish (`home_hub_list` vector). */
-export function buildHomeHubList(masterSeed: string | Uint8Array, hubs: string[], issuedAt: number, sequence: number): HomeHubList {
-  const secret = seedBytes(masterSeed, "master seed");
-  const master = bytesToHex(ed25519.getPublicKey(secret));
-  const signature = bytesToHex(ed25519.sign(homeHubListSigningBytes(master, hubs, issuedAt, sequence), secret));
-  return { master_pubkey: master, hubs, issued_at: issuedAt, sequence, signature };
+/** The hash a control record carries to keep this list alive across a transfer. */
+export function homeHubListHash(l: HomeHubList): string {
+  return signedRecordHash(homeHubListSigningBytes(l), l.signature);
 }
 
-export function verifyHomeHubList(list: HomeHubList): boolean {
-  try {
-    return ed25519.verify(
-      hexToBytes(list.signature),
-      homeHubListSigningBytes(list.master_pubkey, list.hubs, list.issued_at, list.sequence),
-      hexToBytes(list.master_pubkey),
-    );
-  } catch {
-    return false;
-  }
+/** A controller-signed HomeHubList (`home_hub_list` vector). */
+export function buildHomeHubList(controller: Signer, body: Omit<HomeHubList, "signature">): HomeHubList {
+  return { ...body, signature: signHex(controller, homeHubListSigningBytes(body)) };
+}
+
+/** Signed by the controller of its era, and live at the chain's head (signed in its era, or carried). */
+export function verifyHomeHubList(list: HomeHubList, chain: ControlChain): boolean {
+  return list.identity_id === chain.identityId && chain.verifySignedRecord(list.control_seq, homeHubListSigningBytes(list), list.signature);
 }
 
 /**
- * The designation `hub` holds for a master, or `null` when it holds none (404).
- * A list whose signature does not verify throws: the hub is not trusted with it.
+ * The list `hub` holds for an identity, or `null` when it holds none (404). It
+ * is checked against `chain` (or the chain the same hub serves): a list that
+ * is not live under it throws, the hub is not trusted with it.
  */
-export async function getHomeHubDesignation(hub: HubTarget, masterPubkey: string, opts?: HubCallOptions): Promise<HomeHubList | null> {
-  const res = await hubCall(hub, `/identity/${masterPubkey}/designation`, { allow: [404] }, opts);
+export async function getHomeHubDesignation(
+  hub: HubTarget,
+  identityId: string,
+  opts: HubCallOptions & { chain?: ControlChain } = {},
+): Promise<HomeHubList | null> {
+  const res = await hubCall(hub, `/identity/${identityId}/designation`, { allow: [404] }, opts);
   if (res.status === 404) return null;
   const list = (await res.json()) as HomeHubList;
-  if (list.master_pubkey !== masterPubkey || !verifyHomeHubList(list)) {
-    throw new HubError(res.status, "the designation is not signed by the master it was asked for");
+  const chain = opts.chain ?? (await getControlChain(hub, identityId, opts));
+  if (!chain || list.identity_id !== identityId || !verifyHomeHubList(list, chain)) {
+    throw new HubError(res.status, "the home hub list is not live under the identity's control chain");
   }
   return list;
 }
 
-/** Publishes a master-signed HomeHubList to one hub. */
+/** Publishes a signed HomeHubList to one hub. The hub must hold the identity's chain (409 otherwise) and have met it (403). */
 export async function putHomeHubDesignation(hub: HubTarget, list: HomeHubList, opts?: HubCallOptions): Promise<void> {
-  await hubCall(hub, `/identity/${list.master_pubkey}/designation`, { method: "POST", body: list }, opts);
-}
-
-/**
- * The first hub an account signs in to becomes its home hub: personal state
- * (the prefs blob, the DM inbox) needs a published list to live in. A no-op
- * once a designation exists, including a deliberately emptied one, so it never
- * overrides the user's choice. Needs the entropy the master derives from, so a
- * paired device (which holds a subkey only) cannot call it. Returns the list it
- * published, or `undefined` when one already existed.
- */
-export async function ensureHomeHubDesignation(
-  hub: HubTarget,
-  entropy: string | Uint8Array,
-  opts: HubCallOptions & { now?: number } = {},
-): Promise<HomeHubList | undefined> {
-  const masterSeed = masterSeedFromEntropy(entropy);
-  const master = bytesToHex(ed25519.getPublicKey(masterSeed));
-  if (await getHomeHubDesignation(hub, master, opts)) return undefined;
-  const list = buildHomeHubList(masterSeed, [hubUrlOf(hub)], opts.now ?? Math.floor(Date.now() / 1000), 1);
-  await putHomeHubDesignation(hub, list, opts);
-  return list;
+  await hubCall(hub, `/identity/${list.identity_id}/designation`, { method: "POST", body: list }, opts);
 }

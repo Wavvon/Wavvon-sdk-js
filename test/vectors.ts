@@ -24,3 +24,11 @@ export function vector(name: string): Record<string, any> { // eslint-disable-li
   if (!v) throw new Error(`vector ${name} missing from ${vectorsPath}`);
   return resolveRefs(v, file.fixtures) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 }
+
+/** One fixture of wire-vectors.json. Only call when `vectorsPresent`. */
+export function fixture(name: string): string {
+  const file = JSON.parse(readFileSync(vectorsPath, "utf8")) as { fixtures: Record<string, string> };
+  const f = file.fixtures[name];
+  if (f === undefined) throw new Error(`unknown fixture ${name}`);
+  return f;
+}

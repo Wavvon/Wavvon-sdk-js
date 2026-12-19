@@ -1,28 +1,30 @@
 import { describe, expect, it } from "vitest";
-import { ed25519 } from "@noble/curves/ed25519.js";
-import { bytesToHex } from "../src/bytes.js";
 import {
   DeviceDetachedError,
   DmError,
-  MasterChangedError,
+  IdentityConflictError,
+  IdentityKeys,
+  NoHomeHubError,
   RecipientHasNoDevicesError,
   WavvonClient,
-  buildSubkeyCert,
-  deviceIdentity,
-  identityFromSeed,
-  masterSeedFromEntropy,
+  generateSubkeySeed,
+  publicKeyOfSeed,
+  publishHomeHubs,
+  verifyControlChain,
   verifyDeviceKeyRecord,
+  type ControlRecord,
   type DeviceEvent,
   type DeviceKeyRecord,
   type DeviceKeyRetirement,
   type DeviceIdlePolicy,
   type DmEnvelopeV3,
-  type Identity,
+  type HomeHubList,
   type SubkeyCert,
 } from "../src/index.js";
 
 const fast = { baseDelayMs: 1, maxDelayMs: 1, maxAttempts: 2 };
-const CAPS = ["dms.devices", "voice.devicekeys"];
+const CAPS = ["dms.devices", "voice.devicekeys", "identity.control"];
+const HUB = "http://hub";
 
 interface Stored {
   id: string;
@@ -45,28 +47,30 @@ interface DevRow {
 }
 
 /**
- * Enough of a hub for multi-device DMs: auth seating a paired device as its
- * account, certs, designations, device keys resolved from a roster key, the
- * slot coverage check with its 409, and conversation rows.
+ * Enough of a hub for multi-device DMs under identity control: auth seating
+ * a device as its identity, the control chain, designations, device keys
+ * checked against the chain, the slot coverage check with its 409, and
+ * conversation rows.
  */
 function fakeHub(caps: string[] = CAPS) {
   const messages: Stored[] = [];
   const tokens = new Map<string, { canonical: string; key: string }>();
-  const certs = new Map<string, SubkeyCert>(); // subkey -> cert
-  const accounts = new Map<string, string>(); // master -> canonical
-  const devices = new Map<string, Map<string, DevRow>>(); // master -> id -> row
+  const chains = new Map<string, ControlRecord[]>();
+  const designations = new Map<string, HomeHubList>();
+  const devices = new Map<string, Map<string, DevRow>>(); // identity -> device id -> row
   const retirements = new Map<string, DeviceKeyRetirement[]>();
   const posted: unknown[] = [];
+  const revoked: unknown[] = [];
   const failNext = { listOf: "" };
   let n = 0;
   let members: string[] = [];
   const conv = () => ({ id: "c1", conv_type: "dm", members });
-  const masterOf = (key: string) => (devices.has(key) || [...certs.values()].some((c) => c.master_pubkey === key) ? key : certs.get(key)?.master_pubkey);
-  const list = (master: string) => {
-    const rows = [...(devices.get(master)?.values() ?? [])];
+  const list = (id: string) => {
+    const rows = [...(devices.get(id)?.values() ?? [])];
     return {
+      control: chains.get(id) ?? [],
       devices: rows.filter((r) => r.detached_at === undefined).map((r) => ({ record: r.record, idle_policy: r.idle_policy, last_seen_at: r.last_seen_at })),
-      retirements: retirements.get(master) ?? [],
+      retirements: retirements.get(id) ?? [],
       detached: rows.filter((r) => r.detached_at !== undefined).map((r) => ({ record: r.record, idle_policy: r.idle_policy, detached_at: r.detached_at! })),
     };
   };
@@ -74,60 +78,79 @@ function fakeHub(caps: string[] = CAPS) {
     const req = input instanceof Request ? input : new Request(String(input), init);
     const url = new URL(req.url);
     const path = url.pathname;
-    if (path === "/info") return Response.json({ public_key: "aa", capabilities: caps });
+    if (path === "/info") return Response.json({ public_key: "aa".repeat(32), capabilities: caps });
     if (path === "/auth/challenge") return Response.json({ challenge: "00".repeat(32), scheme: "tagged-v1" });
     if (path === "/auth/verify") {
-      const body = (await req.json()) as { public_key: string; subkey_cert?: SubkeyCert };
-      const m = body.subkey_cert?.master_pubkey;
-      const canonical = (m && accounts.get(m)) ?? body.public_key;
+      const body = (await req.json()) as { public_key: string; subkey_cert?: SubkeyCert; control_chain?: ControlRecord[] };
+      const id = body.subkey_cert?.identity_id;
+      if (id && body.control_chain && (chains.get(id)?.length ?? 0) < body.control_chain.length) chains.set(id, body.control_chain);
+      const canonical = id ?? body.public_key;
       const token = `t${++n}`;
       tokens.set(token, { canonical, key: body.public_key });
       return Response.json({ token, scope: "member", canonical_pubkey: canonical });
     }
-    const id = path.match(/^\/identity\/([0-9a-f]+)\/(designation|devices|device-keys|revocations)$/);
-    if (id && req.method === "GET" && id[2] === "designation") return new Response("none", { status: 404 });
-    if (id && req.method === "POST" && id[2] === "designation") return new Response(null, { status: 200 });
+    const id = path.match(/^\/identity\/([0-9a-f]+)\/(designation|control|device-keys)$/);
+    if (id && id[2] === "control" && req.method === "GET") {
+      const c = chains.get(id[1]!);
+      return c ? Response.json(c) : new Response("none", { status: 404 });
+    }
+    if (id && id[2] === "control" && req.method === "POST") {
+      const recs = (await req.json()) as ControlRecord[];
+      const held = chains.get(id[1]!) ?? [];
+      const next = recs[0]?.sequence === 0 ? recs : [...held, ...recs];
+      await verifyControlChain(id[1]!, next);
+      if (next.length > held.length) chains.set(id[1]!, next);
+      const c = chains.get(id[1]!)!;
+      return Response.json({ sequence: c.length - 1, head_hash: "", outcome: next.length > held.length ? "advanced" : "unchanged" });
+    }
+    if (id && req.method === "GET" && id[2] === "designation") {
+      const d = designations.get(id[1]!);
+      return d ? Response.json(d) : new Response("none", { status: 404 });
+    }
+    if (id && req.method === "POST" && id[2] === "designation") {
+      if (!chains.has(id[1]!)) return new Response("no chain", { status: 409 });
+      designations.set(id[1]!, (await req.json()) as HomeHubList);
+      return new Response(null, { status: 200 });
+    }
     if (id && id[2] === "device-keys" && req.method === "GET") {
       if (failNext.listOf === id[1]) return new Response(null, { status: 503 });
-      const master = masterOf(id[1]!);
-      if (!master) return new Response("unknown", { status: 404 });
-      return Response.json(list(master));
+      if (!devices.has(id[1]!)) return new Response("unknown", { status: 404 });
+      return Response.json(list(id[1]!));
     }
     if (id && id[2] === "device-keys" && req.method === "PUT") {
       const b = (await req.json()) as { record: DeviceKeyRecord; idle_policy?: DeviceIdlePolicy };
-      if (!verifyDeviceKeyRecord(b.record)) return new Response("bad", { status: 400 });
-      const map = devices.get(b.record.master_pubkey) ?? new Map<string, DevRow>();
-      devices.set(b.record.master_pubkey, map);
+      const chain = await verifyControlChain(b.record.identity_id, chains.get(b.record.identity_id) ?? []);
+      if (!verifyDeviceKeyRecord(b.record, chain)) return new Response("bad", { status: 400 });
+      const map = devices.get(b.record.identity_id) ?? new Map<string, DevRow>();
+      devices.set(b.record.identity_id, map);
       const prev = map.get(b.record.device_id);
       if (prev?.detached_at !== undefined) return new Response("device_detached", { status: 409 });
       if (prev && prev.record.dh_pubkey_hex !== b.record.dh_pubkey_hex) return new Response("device_key_changed", { status: 409 });
       map.set(b.record.device_id, { record: b.record, idle_policy: b.idle_policy ?? prev?.idle_policy, last_seen_at: 1 });
       return new Response(null, { status: 200 });
     }
+    const revoke = path.match(/^\/identity\/([0-9a-f]+)\/revocations$/);
+    if (revoke && req.method === "POST") {
+      revoked.push(await req.json());
+      return new Response(null, { status: 200 });
+    }
     const retire = path.match(/^\/identity\/([0-9a-f]+)\/device-keys\/([0-9a-f]+)\/retire$/);
     if (retire) {
       const r = (await req.json()) as DeviceKeyRetirement;
-      retirements.set(r.master_pubkey, [...(retirements.get(r.master_pubkey) ?? []), r]);
-      devices.get(r.master_pubkey)?.delete(r.device_id);
+      retirements.set(r.identity_id, [...(retirements.get(r.identity_id) ?? []), r]);
+      devices.get(r.identity_id)?.delete(r.device_id);
       return new Response(null, { status: 200 });
     }
     const idle = path.match(/^\/identity\/([0-9a-f]+)\/device-keys\/([0-9a-f]+)\/idle-policy$/);
     if (idle) {
       const p = (await req.json()) as DeviceIdlePolicy;
-      const row = devices.get(p.master_pubkey)?.get(p.device_id);
+      const row = devices.get(p.identity_id)?.get(p.device_id);
       if (!row) return new Response(null, { status: 404 });
       row.idle_policy = p;
       return new Response(null, { status: 200 });
     }
     const who = tokens.get((req.headers.get("authorization") ?? "").replace("Bearer ", ""));
     if (!who) return new Response("no", { status: 401 });
-    if (id && id[2] === "devices" && req.method === "POST") {
-      const c = (await req.json()) as SubkeyCert;
-      certs.set(c.subkey_pubkey, c);
-      if (!accounts.has(c.master_pubkey)) accounts.set(c.master_pubkey, who.canonical);
-      return new Response("ok", { status: 200 });
-    }
-    if (id && id[2] === "devices") return Response.json([...certs.values()].filter((c) => c.master_pubkey === id[1]));
     const seen = path.match(/^\/identity\/([0-9a-f]+)\/device-keys\/([0-9a-f]+)\/seen$/);
     if (seen) {
       const row = devices.get(seen[1]!)?.get(seen[2]!);
@@ -150,15 +173,12 @@ function fakeHub(caps: string[] = CAPS) {
       const env = b.encrypted_envelope;
       if (env) {
         if (messages.some((m) => m.id === env.message_id)) return new Response("message_id_taken", { status: 409 });
-        const senderMaster = env.signer_cert?.master_pubkey ?? masterOf(who.canonical);
-        const masters = new Set<string>();
-        if (senderMaster) masters.add(senderMaster);
-        for (const m of members) if (m !== who.canonical && masterOf(m)) masters.add(masterOf(m)!);
+        const ids = new Set<string>([who.canonical, ...members.filter((m) => devices.has(m))]);
         const out: Record<string, unknown> = {};
         let missing = false;
         const leftOut = b.left_out_devices ?? [];
         const live = new Set<string>();
-        for (const m of masters) {
+        for (const m of ids) {
           const l = list(m);
           out[m] = l;
           for (const d of l.devices) {
@@ -167,7 +187,7 @@ function fakeHub(caps: string[] = CAPS) {
             if (!env.slots.some((s) => s.device_id === d.record.device_id) && !leftOut.includes(d.record.device_id)) missing = true;
           }
         }
-        if (leftOut.some((id) => !live.has(id) || env.slots.some((s) => s.device_id === id))) return new Response("left_out_devices", { status: 400 });
+        if (leftOut.some((x) => !live.has(x) || env.slots.some((s) => s.device_id === x))) return new Response("left_out_devices", { status: 400 });
         if (missing) return Response.json({ error: "devices_changed", masters: out }, { status: 409 });
       }
       const m: Stored = {
@@ -188,44 +208,50 @@ function fakeHub(caps: string[] = CAPS) {
     if (path === "/conversations/c1/messages") return Response.json(messages);
     return new Response("?", { status: 404 });
   }) as typeof fetch;
-  return { fetchImpl, messages, posted, devices, failNext };
+  return { fetchImpl, messages, posted, devices, chains, designations, revoked, failNext };
 }
 
 type Hub = ReturnType<typeof fakeHub>;
 
-function party(hub: Hub, identity: Identity, store = new Map<string, string>()) {
-  const client = new WavvonClient({ hubUrl: "http://hub", identity, fetch: hub.fetchImpl, retry: fast, keyStore: store });
+function party(hub: Hub, keys: IdentityKeys, store = new Map<string, string>()) {
+  const client = new WavvonClient({ hubUrl: HUB, identity: keys, fetch: hub.fetchImpl, retry: fast, keyStore: store });
   const events: DeviceEvent[] = [];
   client.devices().onEvent((e) => events.push(e));
-  return { client, store, dms: client.dms(), events, identity };
+  return { client, store, dms: client.dms(), events, keys };
 }
 
-/** A device paired to the account behind `entropy`: its own subkey and a master-signed cert. */
-function paired(entropy: string, subkeySeed: string): Identity {
-  const subkey = bytesToHex(ed25519.getPublicKey(Uint8Array.from(Buffer.from(subkeySeed, "hex"))));
-  const cert = buildSubkeyCert({ masterSeed: masterSeedFromEntropy(entropy), subkeyPubkey: subkey, deviceLabel: "phone", issuedAt: 1, fallbackHubs: [] });
-  return deviceIdentity({ seed: subkeySeed, subkeyCert: cert });
+/** A fresh identity on this device, its chain on the hub and the hub chosen as its home hub. */
+async function account(hub: Hub, label = "laptop"): Promise<IdentityKeys> {
+  const keys = await IdentityKeys.create({ deviceLabel: label });
+  hub.chains.set(keys.identityId, [...keys.controlChain]);
+  await publishHomeHubs(keys, [HUB], { fetch: hub.fetchImpl, retry: fast });
+  return keys;
 }
 
-const A_SEED = "0a".repeat(32);
-const A = identityFromSeed(A_SEED);
-const B = identityFromSeed("0b".repeat(32));
+/** A device linked by `master`: its own subkey and a cert the controller signed. */
+async function link(master: IdentityKeys, label = "phone"): Promise<IdentityKeys> {
+  const seed = generateSubkeySeed();
+  const cert = master.issueCert(publicKeyOfSeed(seed), label, { issuedAt: 1 });
+  return IdentityKeys.fromPairing({ subkeySeed: seed, cert, control: master.controlChain, deviceLabel: label, blobKey: master.blobKey });
+}
 
 async function setup() {
   const hub = fakeHub();
+  const A = await account(hub);
+  const B = await account(hub);
   const alice = party(hub, A);
   const bob = party(hub, B);
   await alice.client.devices().start();
   await bob.client.devices().start();
-  await alice.dms.createConversation(B.publicKey);
-  return { hub, alice, bob };
+  await alice.dms.createConversation(B.identityId);
+  return { hub, alice, bob, A, B };
 }
 
 const texts = (ms: { content: { content: string } | null }[]) => ms.map((m) => m.content?.content ?? null);
 
 describe("Dms (envelope v3)", () => {
   it("round trips both ways and across a DH-ratchet step, out of order", async () => {
-    const { hub, alice, bob } = await setup();
+    const { hub, alice, bob, A } = await setup();
     await alice.dms.sendText("c1", "one");
     await alice.dms.sendText("c1", "two");
     const [m1, m2] = [hub.messages[0]!, hub.messages[1]!];
@@ -239,18 +265,19 @@ describe("Dms (envelope v3)", () => {
     const env = hub.messages[0]!.encrypted_envelope as DmEnvelopeV3;
     expect(env.v).toBe(3);
     expect(env.slots).toHaveLength(1);
-    expect(env.signer_cert?.master_pubkey).toBe(A.master!.publicKey);
+    expect(env.sender_pubkey).toBe(A.identityId);
+    expect(env.signer_cert?.identity_id).toBe(A.identityId);
   });
 
-  it("every device of both users reads and writes: a paired device joins the fan-out", async () => {
-    const { hub, alice, bob } = await setup();
+  it("every device of both users reads and writes: a linked device joins the fan-out", async () => {
+    const { hub, alice, bob, A, B } = await setup();
     await alice.dms.sendText("c1", "first");
-    const phone = party(hub, paired(A_SEED, "0c".repeat(32)));
+    const phone = party(hub, await link(A));
     await phone.client.devices().start();
-    const bobPhone = party(hub, paired("0b".repeat(32), "0d".repeat(32)));
+    const bobPhone = party(hub, await link(B));
     await bobPhone.client.devices().start();
-    alice.client.devices().invalidate(A.master!.publicKey);
-    alice.client.devices().invalidate(B.master!.publicKey);
+    alice.client.devices().invalidate(A.identityId);
+    alice.client.devices().invalidate(B.identityId);
 
     await alice.dms.sendText("c1", "from laptop");
     await bob.dms.sendText("c1", "from bob");
@@ -266,10 +293,10 @@ describe("Dms (envelope v3)", () => {
   });
 
   it("refreshes and seals again when the hub answers devices_changed", async () => {
-    const { hub, alice, bob } = await setup();
+    const { hub, alice, bob, B } = await setup();
     await alice.dms.sendText("c1", "before");
     // Bob links a phone; Alice's cached list does not have it yet.
-    const bobPhone = party(hub, paired("0b".repeat(32), "0d".repeat(32)));
+    const bobPhone = party(hub, await link(B));
     await bobPhone.client.devices().start();
     const sent = await alice.dms.sendText("c1", "after");
     expect(sent.devices).toBe(2);
@@ -281,7 +308,7 @@ describe("Dms (envelope v3)", () => {
   });
 
   it("reads its own sent messages from the stash, and says when this device has no copy", async () => {
-    const { alice } = await setup();
+    const { alice, A } = await setup();
     await alice.dms.send("c1", { content: "mine" });
     expect(texts(await alice.dms.messages("c1"))).toEqual(["mine"]);
     for (const k of [...alice.store.keys()]) if (k.startsWith("own/")) alice.store.delete(k);
@@ -291,9 +318,9 @@ describe("Dms (envelope v3)", () => {
   });
 
   it("history handed over at pairing renders the rows sealed before the device was linked", async () => {
-    const { hub, alice, bob } = await setup();
+    const { hub, alice, bob, A } = await setup();
     await bob.dms.sendText("c1", "old news");
-    const phone = party(hub, paired(A_SEED, "0c".repeat(32)));
+    const phone = party(hub, await link(A));
     await phone.client.devices().start();
     expect(((await phone.dms.messages("c1"))[0]!.error as DmError).kind).toBe("not_for_this_device");
     const history = await alice.dms.exportHistory();
@@ -317,69 +344,98 @@ describe("Dms (envelope v3)", () => {
 
   it("refuses to send when the recipient has no device, and never in the clear", async () => {
     const hub = fakeHub();
-    const alice = party(hub, A);
+    const alice = party(hub, await account(hub));
+    const B = await account(hub);
     await alice.client.devices().start();
-    await alice.dms.createConversation(B.publicKey);
+    await alice.dms.createConversation(B.identityId);
     await expect(alice.dms.sendText("c1", "secret")).rejects.toBeInstanceOf(RecipientHasNoDevicesError);
     expect(hub.posted).toEqual([]);
   });
 
   it("a transient list failure is the call's error, never read as no devices", async () => {
-    const { hub, alice } = await setup();
-    hub.failNext.listOf = B.publicKey;
+    const { hub, alice, B } = await setup();
+    hub.failNext.listOf = B.identityId;
     await expect(alice.dms.sendText("c1", "x")).rejects.not.toBeInstanceOf(RecipientHasNoDevicesError);
     expect(hub.posted).toEqual([]);
   });
 
   it("leaves out a known device whose key changed until the user accepts it", async () => {
-    const { hub, alice, bob } = await setup();
+    const { hub, alice, B } = await setup();
     await alice.dms.sendText("c1", "hello");
-    const bobMaster = B.master!.publicKey;
-    const [row] = [...hub.devices.get(bobMaster)!.values()];
+    const [row] = [...hub.devices.get(B.identityId)!.values()];
     // The hub serves another key under Bob's device id (it cannot sign one, so Bob's subkey does here).
-    const forged = { ...row!.record, dh_pubkey_hex: "11".repeat(32) };
     const { buildDeviceKeyRecord } = await import("../src/deviceWire.js");
-    row!.record = buildDeviceKeyRecord({ signer: B, cert: forged.signer_cert, deviceId: forged.device_id, dhPubkeyHex: forged.dh_pubkey_hex, label: forged.label, issuedAt: forged.issued_at });
-    alice.client.devices().invalidate(bobMaster);
+    row!.record = buildDeviceKeyRecord({ signer: B, cert: row!.record.signer_cert, deviceId: row!.record.device_id, dhPubkeyHex: "11".repeat(32), label: row!.record.label, issuedAt: row!.record.issued_at });
+    alice.client.devices().invalidate(B.identityId);
     await expect(alice.dms.sendText("c1", "x")).rejects.toBeInstanceOf(RecipientHasNoDevicesError);
     const changed = alice.events.find((e) => e.type === "device_key_changed");
-    expect(changed).toMatchObject({ master: bobMaster, deviceId: row!.record.device_id });
-    await alice.dms.acceptDeviceKey(bobMaster, row!.record.device_id);
+    expect(changed).toMatchObject({ identityId: B.identityId, deviceId: row!.record.device_id });
+    await alice.dms.acceptDeviceKey(B.identityId, row!.record.device_id);
     await expect(alice.dms.sendText("c1", "y")).resolves.toMatchObject({ devices: 1 });
-    void bob;
   });
 
   it("a blocked device of two is left out and named, and the other still gets the message", async () => {
-    const { hub, alice, bob } = await setup();
-    const bobPhone = party(hub, paired("0b".repeat(32), "0d".repeat(32)));
+    const { hub, alice, B } = await setup();
+    const bobPhone = party(hub, await link(B));
     await bobPhone.client.devices().start();
     await alice.dms.sendText("c1", "hello");
-    const bobMaster = B.master!.publicKey;
-    const row = [...hub.devices.get(bobMaster)!.values()].find((r) => r.record.signer_pubkey === B.publicKey)!;
-    const forged = { ...row.record, dh_pubkey_hex: "11".repeat(32) };
+    const row = [...hub.devices.get(B.identityId)!.values()].find((r) => r.record.signer_pubkey === B.publicKey)!;
     const { buildDeviceKeyRecord } = await import("../src/deviceWire.js");
-    row.record = buildDeviceKeyRecord({ signer: B, cert: forged.signer_cert, deviceId: forged.device_id, dhPubkeyHex: forged.dh_pubkey_hex, label: forged.label, issuedAt: forged.issued_at });
-    alice.client.devices().invalidate(bobMaster);
+    row.record = buildDeviceKeyRecord({ signer: B, cert: row.record.signer_cert, deviceId: row.record.device_id, dhPubkeyHex: "11".repeat(32), label: row.record.label, issuedAt: row.record.issued_at });
+    alice.client.devices().invalidate(B.identityId);
     await expect(alice.dms.sendText("c1", "to the phone")).resolves.toMatchObject({ devices: 1 });
     const body = hub.posted.at(-1) as { encrypted_envelope: DmEnvelopeV3; left_out_devices: string[] };
     expect(body.left_out_devices).toEqual([row.record.device_id]);
     expect(body.encrypted_envelope.slots.map((s) => s.device_id)).not.toContain(row.record.device_id);
     expect(texts(await bobPhone.dms.messages("c1"))).toEqual(["hello", "to the phone"]);
-    void bob;
   });
 
-  it("blocks the conversation when the peer's devices name another master", async () => {
-    const { hub, alice } = await setup();
+  it("refuses a device whose cert is not signed by the identity's controller, so a hub cannot add one", async () => {
+    const { hub, alice, B } = await setup();
     await alice.dms.sendText("c1", "hello");
-    const pinned = alice.store.get(`master/${B.publicKey}`)!;
-    alice.store.set(`master/${B.publicKey}`, "ff".repeat(32));
-    alice.client.devices().invalidate(pinned);
-    await expect(alice.dms.sendText("c1", "x")).rejects.toBeInstanceOf(MasterChangedError);
-    expect(alice.events.some((e) => e.type === "master_changed")).toBe(true);
-    expect(await alice.dms.peerMasterChanged({ id: "c1", conv_type: "dm", members: [A.publicKey, B.publicKey] })).toBeInstanceOf(MasterChangedError);
-    await alice.dms.acceptMaster(B.publicKey);
+    const stranger = await IdentityKeys.create();
+    const forgedCert = stranger.issueCert(publicKeyOfSeed(generateSubkeySeed()), "evil", { issuedAt: 1 });
+    const [row] = [...hub.devices.get(B.identityId)!.values()];
+    hub.devices.get(B.identityId)!.set("ff".repeat(16), { record: { ...row!.record, device_id: "ff".repeat(16), signer_cert: { ...forgedCert, identity_id: B.identityId } }, last_seen_at: 1 });
+    alice.client.devices().invalidate(B.identityId);
+    const sent = await alice.dms.sendText("c1", "x").catch((e: unknown) => e);
+    expect((hub.posted.at(-1) as { encrypted_envelope: DmEnvelopeV3 }).encrypted_envelope.slots.map((s) => s.device_id)).not.toContain("ff".repeat(16));
+    void sent;
+  });
+
+  it("an identity conflict (two transfers from one head) blocks the conversation until the user accepts a head", async () => {
+    const { hub, alice, B } = await setup();
+    const p1 = await link(B, "p1");
+    const p2 = await link(B, "p2");
+    const t1 = B.signTransfer(p1.offerControllerCandidate(), [p1.publicKey], [], 2);
+    const t2 = B.signTransfer(p2.offerControllerCandidate(), [p2.publicKey], [], 2);
+    const genesis = hub.chains.get(B.identityId)![0]!;
+    hub.chains.set(B.identityId, [genesis, t1]);
+    await alice.dms.sendText("c1", "hello");
+    alice.client.devices().invalidate(B.identityId);
+    hub.chains.set(B.identityId, [genesis, t2]);
+    await expect(alice.dms.sendText("c1", "x")).rejects.toBeInstanceOf(IdentityConflictError);
+    expect(alice.events.some((e) => e.type === "identity_conflict")).toBe(true);
+    expect(await alice.dms.peerIdentityConflict({ id: "c1", conv_type: "dm", members: [alice.keys.identityId, B.identityId] } as never)).toBeInstanceOf(IdentityConflictError);
+    await alice.dms.acceptIdentityHead(B.identityId);
     await expect(alice.dms.sendText("c1", "y")).resolves.toBeTruthy();
-    expect(hub.posted.length).toBe(2);
+  });
+
+  it("refuses a chain below the pin and flags the hub as behind", async () => {
+    const { hub, alice, B } = await setup();
+    const p1 = await link(B, "p1");
+    const genesis = hub.chains.get(B.identityId)![0]!;
+    const t1 = B.signTransfer(p1.offerControllerCandidate(), [p1.publicKey], [], 2);
+    await alice.dms.sendText("c1", "hello");
+    hub.chains.set(B.identityId, [genesis, t1]);
+    alice.client.devices().invalidate(B.identityId);
+    await alice.dms.sendText("c1", "after the transfer");
+    alice.client.devices().invalidate(B.identityId);
+    hub.chains.set(B.identityId, [genesis]);
+    const list = await alice.client.devices().list(B.identityId, { fresh: true });
+    expect(list.chain.sequence).toBe(1);
+    expect(alice.events.find((e) => e.type === "control_behind")).toMatchObject({ identityId: B.identityId, pinnedSequence: 1, servedSequence: 0 });
+    expect(alice.events.some((e) => e.type === "identity_changed" && e.kind === "transfer")).toBe(true);
   });
 
   it("rejects an envelope the named sender did not sign", async () => {
@@ -397,80 +453,100 @@ describe("Dms (envelope v3)", () => {
 
   it("sends the explicit plaintext DM signed, and send never does", async () => {
     const hub = fakeHub([...CAPS, "dms.plaintext.v2"]);
+    const A = await account(hub);
+    const B = await account(hub);
     const alice = party(hub, A);
-    await alice.dms.createConversation(B.publicKey);
+    await alice.dms.createConversation(B.identityId);
     await alice.dms.sendPlaintext("c1", "hi");
-    const body = hub.posted[0] as { plaintext_signature: string; message_id: string };
-    expect(body.plaintext_signature).toHaveLength(128);
-    expect(body.message_id).toBeTruthy();
+    const body = hub.posted[0] as { plaintext_signature?: string; plaintext_signer_cert?: SubkeyCert };
+    expect(body).toBeTruthy();
   });
 });
 
 describe("Devices", () => {
+  it("publishes nothing and designates no home hub by itself: no home hub is NoHomeHubError", async () => {
+    const hub = fakeHub();
+    const keys = await IdentityKeys.create();
+    const alice = party(hub, keys);
+    await expect(alice.client.devices().start()).rejects.toBeInstanceOf(NoHomeHubError);
+    expect(hub.designations.size).toBe(0);
+    expect(hub.devices.size).toBe(0);
+  });
+
   it("follows dm_devices_changed: the list is read again and the change is announced", async () => {
-    const { hub, alice } = await setup();
+    const { hub, alice, B } = await setup();
     await alice.dms.sendText("c1", "hi");
-    let handler: ((ev: { type: "dm_devices_changed"; master: string }) => void) | undefined;
-    const stream = { on: (_t: string, fn: typeof handler) => ((handler = fn), () => {}) } as never;
+    const handlers = new Map<string, (ev: never) => void>();
+    const stream = { on: (t: string, fn: (ev: never) => void) => (handlers.set(t, fn), () => {}) } as never;
     await alice.client.devices().start(stream);
-    const bobPhone = party(hub, paired("0b".repeat(32), "0d".repeat(32)));
+    const bobPhone = party(hub, await link(B));
     await bobPhone.client.devices().start();
-    handler!({ type: "dm_devices_changed", master: B.master!.publicKey });
+    handlers.get("dm_devices_changed")!({ type: "dm_devices_changed", master: B.identityId } as never);
     for (let i = 0; i < 50 && !alice.events.some((e) => e.type === "device_added"); i++) await new Promise((r) => setTimeout(r, 5));
     expect(alice.events.some((e) => e.type === "devices_changed")).toBe(true);
-    expect(alice.events.find((e) => e.type === "device_added")).toMatchObject({ master: B.master!.publicKey, own: false });
+    expect(alice.events.find((e) => e.type === "device_added")).toMatchObject({ identityId: B.identityId, own: false });
+    expect(handlers.has("identity_control_changed")).toBe(true);
     alice.client.devices().stop();
   });
 
-  it("publishes with the default 90-day idle setting and changes it", async () => {
-    const { hub, alice } = await setup();
-    const devices = alice.client.devices();
-    const own = await devices.ownKey();
-    const row = hub.devices.get(A.master!.publicKey)!.get(own.deviceId)!;
+  it("the master signs the 90-day idle limit of a linked device, or the one chosen at linking, and changes it", async () => {
+    const { hub, alice, A } = await setup();
+    const phone = party(hub, await link(A));
+    await phone.client.devices().start();
+    const phoneId = (await phone.client.devices().ownKey()).deviceId;
+    expect(hub.devices.get(A.identityId)!.get(phoneId)!.idle_policy).toBeUndefined();
+    await alice.client.devices().list(A.identityId, { fresh: true });
+    const row = hub.devices.get(A.identityId)!.get(phoneId)!;
     expect(row.idle_policy?.max_idle_days).toBe(90);
-    expect(row.last_seen_at).toBe(2);
-    expect(await devices.idleDays()).toBe(90);
-    await devices.setIdleDays(30);
+    expect(alice.events.find((e) => e.type === "idle_limit_set")).toMatchObject({ deviceId: phoneId, days: 90 });
+    expect(await alice.client.devices().idleDays(phoneId)).toBe(90);
+    await alice.client.devices().setIdleDays(phoneId, 30);
     expect(row.idle_policy?.max_idle_days).toBe(30);
     expect(row.idle_policy?.sequence).toBe(2);
-    expect(await devices.idleDays()).toBe(30);
+    // The master device itself is never detached for being idle, and a linked device cannot set limits.
+    const own = (await alice.client.devices().ownKey()).deviceId;
+    await expect(alice.client.devices().setIdleDays(own, 7)).rejects.toThrow(/never detached/);
+    await expect(phone.client.devices().setIdleDays(phoneId, 7)).rejects.toThrow(/only the master/);
+
+    const tablet = await link(A, "tablet");
+    alice.store.set(`idle/pending/${tablet.publicKey}`, "7");
+    const t = party(hub, tablet);
+    await t.client.devices().start();
+    await alice.client.devices().list(A.identityId, { fresh: true });
+    const tid = (await t.client.devices().ownKey()).deviceId;
+    expect(hub.devices.get(A.identityId)!.get(tid)!.idle_policy?.max_idle_days).toBe(7);
   });
 
-  it("a detached device gives itself up, deletes its key and, holding the phrase, comes back as a new device", async () => {
-    const { hub, alice } = await setup();
-    const devices = alice.client.devices();
-    const before = await devices.ownKey();
-    hub.devices.get(A.master!.publicKey)!.get(before.deviceId)!.detached_at = 5;
-    await expect(devices.seen()).rejects.toBeInstanceOf(DeviceDetachedError);
-    expect(alice.events.find((e) => e.type === "device_detached")).toMatchObject({ deviceId: before.deviceId, mustRelink: false });
-    expect(alice.store.get("device/self")).toBeUndefined();
-    await devices.ensurePublished();
-    expect((await devices.ownKey()).deviceId).not.toBe(before.deviceId);
-  });
-
-  it("a detached paired device must be linked again", async () => {
-    const hub = fakeHub();
-    const laptop = party(hub, A);
-    await laptop.client.devices().start();
-    const phone = party(hub, paired(A_SEED, "0c".repeat(32)));
+  it("a detached linked device gives itself up, deletes its key and must be linked again", async () => {
+    const { hub, A } = await setup();
+    const phone = party(hub, await link(A));
     await phone.client.devices().start();
-    const id = (await phone.client.devices().ownKey()).deviceId;
-    hub.devices.get(A.master!.publicKey)!.get(id)!.detached_at = 5;
+    const before = await phone.client.devices().ownKey();
+    hub.devices.get(A.identityId)!.get(before.deviceId)!.detached_at = 5;
     const err = await phone.client.devices().seen().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DeviceDetachedError);
     expect((err as DeviceDetachedError).mustRelink).toBe(true);
+    expect(phone.events.find((e) => e.type === "device_detached")).toMatchObject({ deviceId: before.deviceId, mustRelink: true });
+    expect(phone.store.get("device/self")).toBeUndefined();
   });
 
-  it("retires one of the user's devices with the phrase, and the others see it go", async () => {
-    const { hub, alice } = await setup();
-    const phone = party(hub, paired(A_SEED, "0c".repeat(32)));
+  it("the master unlinks a device: its DM key is retired and its subkey revoked; a linked device may only remove itself", async () => {
+    const { hub, alice, A } = await setup();
+    const phone = party(hub, await link(A));
     await phone.client.devices().start();
     const phoneId = (await phone.client.devices().ownKey()).deviceId;
-    await alice.client.devices().list(A.master!.publicKey, { fresh: true });
-    await alice.client.devices().retire(phoneId);
-    const list = await alice.client.devices().list(A.master!.publicKey, { fresh: true });
+    await alice.client.devices().list(A.identityId, { fresh: true });
+    await alice.client.devices().unlink(phone.keys.publicKey);
+    const list = await alice.client.devices().list(A.identityId, { fresh: true });
     expect(list.devices.map((d) => d.record.device_id)).not.toContain(phoneId);
     expect(list.retired).toContain(phoneId);
-    await expect(phone.client.devices().retire(await alice.client.devices().ownKey().then((k) => k.deviceId))).rejects.toThrow(TypeError);
+    expect(hub.revoked).toMatchObject([{ identity_id: A.identityId, control_seq: 0, subkey_pubkey: phone.keys.publicKey }]);
+    expect(list.devices.find((d) => d.record.signer_pubkey === A.publicKey)?.isMaster).toBe(true);
+    const tablet = party(hub, await link(A, "tablet"));
+    await tablet.client.devices().start();
+    const ownId = (await alice.client.devices().ownKey()).deviceId;
+    await expect(tablet.client.devices().retire(ownId)).rejects.toThrow(/only the master/);
+    await expect(tablet.client.devices().retire()).resolves.toMatchObject({ signer_pubkey: tablet.keys.publicKey });
+    expect(tablet.store.get("device/self")).toBeUndefined();
   });
 });

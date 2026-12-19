@@ -8,25 +8,30 @@ import {
   WavvonClient,
   admitFarmToken,
   authenticate,
+  buildGenesisRecord,
   deviceIdentity,
   farmAuthUrl,
   hubRotationSigningBytes,
   identityFromSeed,
   rotationAppliesTo,
   securityLevelOf,
+  seedSigner,
   solveSecurityLevel,
   subkeyCertSigningBytes,
   verifySecurityLevel,
   type SubkeyCert,
 } from "../src/index.js";
 
-const masterSeed = "01".repeat(32);
+const controllerSeed = "01".repeat(32);
 const deviceSeed = "02".repeat(32);
+const controller = seedSigner(controllerSeed);
+const genesis = buildGenesisRecord(seedSigner("03".repeat(32)), controller.publicKey, identityFromSeed(deviceSeed).publicKey, 1700000000);
+const chain = [genesis];
 
 function makeCert(over: Partial<SubkeyCert> = {}): SubkeyCert {
-  const master = identityFromSeed(masterSeed);
   const body = {
-    master_pubkey: master.publicKey,
+    identity_id: genesis.identity_id,
+    control_seq: 0,
     subkey_pubkey: identityFromSeed(deviceSeed).publicKey,
     device_label: "phone",
     issued_at: 1700000000,
@@ -34,22 +39,24 @@ function makeCert(over: Partial<SubkeyCert> = {}): SubkeyCert {
     fallback_hubs: [],
     ...over,
   };
-  return { ...body, signature: bytesToHex(master.sign(subkeyCertSigningBytes(body))) };
+  return { ...body, signature: bytesToHex(controller.sign(subkeyCertSigningBytes(body))) };
 }
 
 describe("deviceIdentity", () => {
   it("signs as the subkey and presents the cert", () => {
-    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert() });
+    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert(), controlChain: chain });
     expect(id.publicKey).toBe(identityFromSeed(deviceSeed).publicKey);
     expect(id.subkeyCert?.device_label).toBe("phone");
-    expect(id.master).toBeUndefined();
+    expect(id.controlChain).toEqual(chain);
   });
 
-  it("refuses a cert for another device or with a bad master signature", () => {
-    expect(() => deviceIdentity({ seed: "09".repeat(32), subkeyCert: makeCert() })).toThrow(TypeError);
-    expect(() => deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert({ device_label: "x" }) })).not.toThrow();
+  it("refuses a cert for another device, another identity, or not signed by its era's controller", () => {
+    expect(() => deviceIdentity({ seed: "09".repeat(32), subkeyCert: makeCert(), controlChain: chain })).toThrow(TypeError);
+    expect(() => deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert({ device_label: "x" }), controlChain: chain })).not.toThrow();
     const forged = { ...makeCert(), device_label: "tampered" };
-    expect(() => deviceIdentity({ seed: deviceSeed, subkeyCert: forged })).toThrow(/signature/);
+    expect(() => deviceIdentity({ seed: deviceSeed, subkeyCert: forged, controlChain: chain })).toThrow(/signed/);
+    expect(() => deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert({ identity_id: "ab".repeat(32) }), controlChain: chain })).toThrow(/another identity/);
+    expect(() => deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert({ control_seq: 1 }), controlChain: chain })).toThrow(/signed/);
   });
 
   it("encodes not_after and fallback hubs", () => {
@@ -73,7 +80,7 @@ function verifyHub(captured: Record<string, unknown>[], extra: (body: Record<str
 describe("authenticate extensions", () => {
   it("sends subkey_cert, security proof, challenge token and alliance grant", async () => {
     const seen: Record<string, unknown>[] = [];
-    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert() });
+    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert(), controlChain: chain });
     const grant = { origin: "h" };
     const s = await authenticate("http://hub", id, {
       fetch: verifyHub(seen),
@@ -86,6 +93,7 @@ describe("authenticate extensions", () => {
     expect(seen[0]).toMatchObject({
       public_key: id.publicKey,
       subkey_cert: id.subkeyCert,
+      control_chain: chain,
       security_nonce: 7,
       security_level: 3,
       challenge_token: "ct",
@@ -99,7 +107,7 @@ describe("authenticate extensions", () => {
     expect(Object.keys(seen[0]!).sort()).toEqual(["challenge", "public_key", "signature"]);
   });
 
-  it("calls a certifications function once, with the master, before the challenge", async () => {
+  it("calls a certifications function once, with the identity, before the challenge", async () => {
     const seen: Record<string, unknown>[] = [];
     const order: string[] = [];
     const inner = verifyHub(seen);
@@ -107,14 +115,14 @@ describe("authenticate extensions", () => {
       order.push(url.split("/").pop()!);
       return inner(url, init);
     }) as typeof fetch;
-    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert() });
+    const id = deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert(), controlChain: chain });
     let calls = 0;
     await authenticate("http://hub", id, {
       fetch: fetchImpl,
       certifications: (ctx) => {
         calls++;
         order.push("certs");
-        expect(ctx).toEqual({ publicKey: id.publicKey, masterPubkey: id.subkeyCert!.master_pubkey, authUrl: "http://hub" });
+        expect(ctx).toEqual({ publicKey: id.publicKey, identityId: id.subkeyCert!.identity_id, authUrl: "http://hub" });
         return [{ c: 1 }];
       },
     });
@@ -270,7 +278,7 @@ describe("WavvonClient sessions", () => {
     const hub = sessionHub({ info: { farm_url: "http://hub" } });
     const client = new WavvonClient({
       hubUrl: "http://hub/hub/x",
-      identity: deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert() }),
+      identity: deviceIdentity({ seed: deviceSeed, subkeyCert: makeCert(), controlChain: chain }),
       fetch: hub.fetchImpl,
     });
     await client.login();

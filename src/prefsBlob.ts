@@ -1,11 +1,11 @@
 import { gcm } from "@noble/ciphers/aes.js";
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, concatBytes, hexToBytes, seedBytes, u64le, utf8, writeStr } from "./bytes.js";
+import type { SubkeyCert } from "./auth.js";
+import { bytesToHex, concatBytes, hexToBytes, u64le, utf8, writeStr } from "./bytes.js";
+import { signHex, verifySig, type ControlChain, type Signer } from "./control.js";
 import { HubError, HubUnavailableError } from "./errors.js";
-import { getHomeHubDesignation } from "./homeHub.js";
-import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
-import { derivePrefsBlobKey, masterSeedFromEntropy } from "./master.js";
+import { hubCall, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import type { IdentityKeys } from "./identityKeys.js";
 
 /** One saved sticker (stickers.md section 2): a reference, never bytes. */
 export interface SavedSticker {
@@ -29,30 +29,45 @@ export interface PrefsBlobContents {
   stickers?: SavedSticker[];
 }
 
-/** The hub stores this ciphertext, a version and the master's signature, and can read nothing. */
+/**
+ * The hub stores this ciphertext, a version and a device's signature, and can
+ * read nothing. Any linked device writes it: its subkey signs, its cert rides
+ * along (SignedPrefsBlob v2).
+ */
 export interface SignedPrefsBlob {
-  master_pubkey: string;
+  identity_id: string;
   blob_version: number;
   ciphertext_hex: string;
+  signer_pubkey: string;
+  signer_cert: SubkeyCert;
   signature: string;
 }
 
-export function prefsBlobSigningBytes(masterPubkey: string, blobVersion: number, ciphertext: Uint8Array): Uint8Array {
-  return concatBytes(utf8("wavvon/prefs-blob/v1\0"), writeStr(masterPubkey), u64le(BigInt(blobVersion)), sha256(ciphertext));
+export function prefsBlobSigningBytes(identityId: string, blobVersion: number, ciphertext: Uint8Array, signerPubkey: string): Uint8Array {
+  return concatBytes(utf8("wavvon/prefs-blob/v2\0"), writeStr(identityId), u64le(BigInt(blobVersion)), sha256(ciphertext), writeStr(signerPubkey));
 }
 
-/** Master-signs a blob. `blobVersion` must exceed what the hub holds, or it answers 409. (`prefs_blob` vector) */
-export function buildPrefsBlob(masterSeed: string | Uint8Array, blobVersion: number, ciphertextHex: string): SignedPrefsBlob {
-  const secret = seedBytes(masterSeed, "master seed");
-  const master = bytesToHex(ed25519.getPublicKey(secret));
-  const signing = prefsBlobSigningBytes(master, blobVersion, hexToBytes(ciphertextHex));
-  return { master_pubkey: master, blob_version: blobVersion, ciphertext_hex: ciphertextHex, signature: bytesToHex(ed25519.sign(signing, secret)) };
+/** Signs a blob with a device subkey. `blobVersion` must exceed what the hub holds, or it answers 409. (`prefs_blob` vector) */
+export function buildPrefsBlob(device: Signer, cert: SubkeyCert, blobVersion: number, ciphertextHex: string): SignedPrefsBlob {
+  if (cert.subkey_pubkey !== device.publicKey) throw new TypeError("the cert names a different subkey");
+  const signing = prefsBlobSigningBytes(cert.identity_id, blobVersion, hexToBytes(ciphertextHex), device.publicKey);
+  return {
+    identity_id: cert.identity_id,
+    blob_version: blobVersion,
+    ciphertext_hex: ciphertextHex,
+    signer_pubkey: device.publicKey,
+    signer_cert: cert,
+    signature: signHex(device, signing),
+  };
 }
 
-export function verifyPrefsBlob(blob: SignedPrefsBlob): boolean {
+/** The signer's cert is live under `chain` and its subkey signed the blob. */
+export function verifyPrefsBlob(blob: SignedPrefsBlob, chain: ControlChain): boolean {
   try {
-    const signing = prefsBlobSigningBytes(blob.master_pubkey, blob.blob_version, hexToBytes(blob.ciphertext_hex));
-    return ed25519.verify(hexToBytes(blob.signature), signing, hexToBytes(blob.master_pubkey));
+    const cert = blob.signer_cert;
+    if (blob.identity_id !== chain.identityId || cert?.identity_id !== blob.identity_id || cert.subkey_pubkey !== blob.signer_pubkey) return false;
+    if (!chain.verifyCert(cert)) return false;
+    return verifySig(blob.signer_pubkey, prefsBlobSigningBytes(blob.identity_id, blob.blob_version, hexToBytes(blob.ciphertext_hex), blob.signer_pubkey), blob.signature);
   } catch {
     return false;
   }
@@ -72,39 +87,15 @@ export function decryptPrefsBlob(ciphertextHex: string, blobKey: Uint8Array): Pr
   return JSON.parse(new TextDecoder().decode(plain)) as PrefsBlobContents;
 }
 
-/** The blob one hub holds for a master, or `null` on a 404. The endpoint is unauthenticated: the envelope carries its own signature. */
-export async function getPrefsBlob(hub: HubTarget, masterPubkey: string, opts?: HubCallOptions): Promise<SignedPrefsBlob | null> {
-  const res = await hubCall(hub, `/identity/${masterPubkey}/prefs`, { allow: [404] }, opts);
+/** The blob one hub holds for an identity, or `null` on a 404. The endpoint is unauthenticated: the envelope carries its own signature. */
+export async function getPrefsBlob(hub: HubTarget, identityId: string, opts?: HubCallOptions): Promise<SignedPrefsBlob | null> {
+  const res = await hubCall(hub, `/identity/${identityId}/prefs`, { allow: [404] }, opts);
   return res.status === 404 ? null : ((await res.json()) as SignedPrefsBlob);
 }
 
 /** Publishes a blob to one hub. A non-increasing `blob_version` is a `HubError` with status 409: re-read and retry. */
 export async function putPrefsBlob(hub: HubTarget, blob: SignedPrefsBlob, opts?: HubCallOptions): Promise<void> {
-  await hubCall(hub, `/identity/${blob.master_pubkey}/prefs`, { method: "PUT", body: blob }, opts);
-}
-
-export interface PrefsTargetsOptions extends HubCallOptions {
-  /** Hubs to use when no designation is published, so the sync works before anything is set up. */
-  fallbackHubs?: string[];
-  /** The hub to try first. */
-  preferred?: string;
-}
-
-/**
- * Where a master's blob lives: the hubs it designated as home, else
- * `fallbackHubs`. The designation is read from `hub`; a hub too old to serve
- * one counts as none.
- */
-export async function resolvePrefsTargets(hub: HubTarget, masterPubkey: string, opts: PrefsTargetsOptions = {}): Promise<string[]> {
-  const urls = new Set<string>();
-  try {
-    for (const u of (await getHomeHubDesignation(hub, masterPubkey, opts))?.hubs ?? []) urls.add(u.replace(/\/+$/, ""));
-  } catch (e) {
-    if (!(e instanceof HubError) && !(e instanceof HubUnavailableError)) throw e;
-  }
-  if (urls.size === 0) for (const u of opts.fallbackHubs ?? [hubUrlOf(hub)]) urls.add(u.replace(/\/+$/, ""));
-  const first = opts.preferred?.replace(/\/+$/, "");
-  return [...urls].sort((a, b) => (a === first ? -1 : b === first ? 1 : 0));
+  await hubCall(hub, `/identity/${blob.identity_id}/prefs`, { method: "PUT", body: blob }, opts);
 }
 
 export interface PrefsSnapshot {
@@ -113,38 +104,32 @@ export interface PrefsSnapshot {
 }
 
 export interface PrefsBlobSyncOptions extends HubCallOptions {
-  /** The seed of the identity that holds the master. A paired device cannot sync (it holds a subkey) unless it was handed `blobKey`. */
-  entropy?: string | Uint8Array;
-  /** A paired device given the key at pairing reads with `blobKey` and `masterPubkey` (its cert's master); it cannot write. */
+  /** This device's keys: the subkey signs, the cert rides along, the chain checks what is read. */
+  keys: IdentityKeys;
+  /** The blob key. Default: the one `keys` holds (made by the master, handed over at pairing). */
   blobKey?: Uint8Array;
-  masterPubkey?: string;
-  masterSeed?: string | Uint8Array;
-  /** Hub URLs that hold the blob, from `resolvePrefsTargets`. */
+  /** The identity's home hubs: the blob lives there and nowhere else. */
   targets: string[];
 }
 
 /**
  * The protocol half of cross-device settings: pull the highest verified
  * version from any home hub, push a new one to all of them, and recover from
- * losing the version race. It holds no app state; the caller decides what goes
- * in `contents` and when to push.
+ * losing the version race. Any linked device reads and writes. It holds no app
+ * state; the caller decides what goes in `contents` and when to push.
  */
 export class PrefsBlobSync {
-  readonly masterPubkey: string;
+  readonly identityId: string;
   private readonly key: Uint8Array;
-  private readonly seed: Uint8Array | undefined;
   private version = 0;
   private base: PrefsBlobContents = { blocked_users: [], voice_settings: {} };
 
   constructor(private readonly opts: PrefsBlobSyncOptions) {
-    const seed = opts.entropy !== undefined ? masterSeedFromEntropy(opts.entropy) : opts.masterSeed !== undefined ? seedBytes(opts.masterSeed, "master seed") : undefined;
-    const key = opts.blobKey ?? (seed ? derivePrefsBlobKey(seed) : undefined);
-    if (!key) throw new TypeError("PrefsBlobSync needs the entropy, or a blob key");
+    const key = opts.blobKey ?? opts.keys.blobKey;
+    if (!key) throw new TypeError("PrefsBlobSync needs the blob key: the master makes it and pairing hands it over");
+    if (!opts.targets.length) throw new TypeError("PrefsBlobSync needs the identity's home hubs");
     this.key = key;
-    this.seed = seed;
-    const master = seed ? bytesToHex(ed25519.getPublicKey(seed)) : opts.masterPubkey;
-    if (!master) throw new TypeError("PrefsBlobSync needs the master pubkey when it has no seed");
-    this.masterPubkey = master;
+    this.identityId = opts.keys.identityId;
   }
 
   /** The newest contents seen or written; what a push carries forward. */
@@ -167,13 +152,13 @@ export class PrefsBlobSync {
     for (const hub of this.opts.targets) {
       let blob: SignedPrefsBlob | null;
       try {
-        blob = await getPrefsBlob(hub, this.masterPubkey, this.opts);
+        blob = await getPrefsBlob(hub, this.identityId, this.opts);
       } catch (e) {
         lastError = e;
         continue;
       }
       answered = true;
-      if (!blob || blob.master_pubkey !== this.masterPubkey || !verifyPrefsBlob(blob)) continue;
+      if (!blob || blob.identity_id !== this.identityId || !verifyPrefsBlob(blob, this.opts.keys.chain)) continue;
       if (best && blob.blob_version <= best.version) continue;
       try {
         best = { version: blob.blob_version, contents: decryptPrefsBlob(blob.ciphertext_hex, this.key) };
@@ -199,10 +184,10 @@ export class PrefsBlobSync {
    * false.
    */
   async push(patch: Partial<PrefsBlobContents>): Promise<boolean> {
-    if (!this.seed) throw new TypeError("this device cannot write the prefs blob: it does not hold the master seed");
     const contents: PrefsBlobContents = { ...this.base, ...patch };
     const version = this.version + 1;
-    const blob = buildPrefsBlob(this.seed, version, encryptPrefsBlob(contents, this.key));
+    const keys = this.opts.keys;
+    const blob = buildPrefsBlob(keys.deviceSigner, keys.subkeyCert, version, encryptPrefsBlob(contents, this.key));
     let accepted = false;
     for (const hub of this.opts.targets) {
       try {

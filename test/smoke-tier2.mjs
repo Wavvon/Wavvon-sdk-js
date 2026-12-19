@@ -8,31 +8,36 @@
 import { randomBytes } from "node:crypto";
 import {
   HubError,
+  IdentityKeys,
+  NoHomeHubError,
   PrefsBlobSync,
+  RecoveryPhrase,
   WavvonClient,
   approvePairing,
   awaitPairingClaim,
   awaitPairingComplete,
-  buildRevocation,
+  cancelRecovery,
   claimPairing,
+  controllerCandidates,
   createPairingOffer,
-  derivePrefsBlobKey,
-  deviceIdentity,
-  ensureHomeHubDesignation,
-  ensureSelfDeviceCert,
   generateSubkeySeed,
+  getControlChain,
   getHomeHubDesignation,
   identityFromSeed,
   listDeviceCerts,
   listDeviceRevocations,
-  masterPublicKey,
-  masterSeedFromEntropy,
+  offerToBecomeMaster,
   ok,
   parsePairingCode,
-  postDeviceRevocation,
-  resolvePrefsTargets,
+  policyHubs,
+  publishHomeHubs,
+  publishRecoveryPolicy,
+  refreshControl,
+  revokeDevice,
   securityLevelOf,
   solveSecurityLevel,
+  startRecovery,
+  transferControl,
 } from "../dist/index.js";
 
 const HUB = (process.env.WAVVON_SMOKE_HUB ?? "http://localhost:3300").replace(/\/+$/, "");
@@ -79,12 +84,12 @@ const client = (opts) => new WavvonClient({ hubUrl: HUB, inviteCode, fetch: thro
 const info = await (await fetch(`${HUB}/info`)).json();
 console.log(`hub ${info.name} ${info.version}, invite_only=${info.invite_only}, min_security_level=${info.min_security_level}`);
 
-// Identity A: the "existing device" holding the entropy. B and C: peers.
+// Identity A: a person's identity, created on this "device" (its master). B and C: peers.
+// Steps 1-2 use a bare key, the shape a client gets from `seed`.
 const seedA = hex();
-const pubA = identityFromSeed(seedA).publicKey;
-const masterA = masterPublicKey(seedA);
-let A; // WavvonClient for A, replaced once A logs in with its self cert
-let selfCert;
+const keysA = await IdentityKeys.create({ deviceLabel: "smoke A" });
+const idA = keysA.identityId;
+let A; // WavvonClient for A's master device
 let paired; // PairedDevice
 let D; // WavvonClient for the paired device
 
@@ -133,44 +138,45 @@ await step("2 proof of work", async () => {
 });
 await sleep(300);
 
-// 3. Device certs and revocation
-await step("3a ensureSelfDeviceCert", async () => {
-  selfCert = await ensureSelfDeviceCert(A, seedA, { deviceLabel: "smoke A" });
-  must(selfCert.master_pubkey === masterA && selfCert.subkey_pubkey === pubA, "cert names the wrong keys");
-});
-await step("3b listDeviceCerts shows it", async () => {
-  const certs = await listDeviceCerts(HUB, masterA, http);
-  must(certs.some((c) => c.subkey_pubkey === pubA), `list: ${JSON.stringify(certs)}`);
-  return `${certs.length} cert(s)`;
-});
-// A logs in from now on presenting its own cert, so the hub links the master
-// to A's user row (the legacy-upgrade path a paired device relies on).
-await step("3c login presenting the self cert", async () => {
-  must(selfCert, "no self cert");
-  A = client({ identity: deviceIdentity({ seed: seedA, subkeyCert: selfCert }) });
+// 3. The identity's chain, its master and home hubs
+await step("3a master login presents the chain", async () => {
+  A = client({ identity: keysA });
   const s = await A.login();
-  must(s.canonicalPubkey === pubA, `canonical ${s.canonicalPubkey}, expected A's key ${pubA}`);
-  return "canonical stays A's key";
+  must(s.canonicalPubkey === idA, `canonical ${s.canonicalPubkey}, expected the identity id ${idA}`);
+  const chain = await getControlChain(HUB, idA, http);
+  must(chain && chain.sequence === 0 && chain.headController === keysA.chain.headController, "the hub does not serve the genesis chain");
+  const certs = await listDeviceCerts(HUB, idA, http);
+  must(certs.some((c) => c.subkey_pubkey === keysA.publicKey), `certs: ${JSON.stringify(certs)}`);
+  return `identity ${idA.slice(0, 12)}, master device ${keysA.publicKey.slice(0, 12)}`;
 });
-const revokedSub = identityFromSeed(hex()).publicKey;
-await step("3d post + list revocation", async () => {
-  const entry = buildRevocation(masterSeedFromEntropy(seedA), revokedSub, Math.floor(Date.now() / 1000));
-  await postDeviceRevocation(HUB, entry, http);
-  const revs = await listDeviceRevocations(HUB, masterA, http);
-  must(revs.some((r) => r.subkey_pubkey === revokedSub && r.signature === entry.signature), `list: ${JSON.stringify(revs)}`);
-  return `${revs.length} revocation(s)`;
+await step("3b nothing is chosen for the user: no home hub until the master names one", async () => {
+  must((await getHomeHubDesignation(HUB, idA, { ...http, chain: keysA.chain })) === null, "a home hub list exists before anyone chose one");
+  try {
+    await createPairingOffer(keysA, [], http);
+    throw new Fail("pairing started with no home hub");
+  } catch (e) {
+    must(e instanceof NoHomeHubError, `expected NoHomeHubError, got ${e}`);
+  }
+});
+await step("3c master names this hub as home hub", async () => {
+  const out = await publishHomeHubs(keysA, [HUB], http);
+  must(out.accepted.length === 1, `failed: ${out.failed.map((f) => f.error?.message)}`);
+  const got = await getHomeHubDesignation(HUB, idA, { ...http, chain: keysA.chain });
+  must(got && got.signature === out.list.signature && got.control_seq === 0, `read back ${JSON.stringify(got)}`);
+  return `hubs ${JSON.stringify(got.hubs)}`;
 });
 await sleep(300);
 
 // 4. Pairing
 await step("4a pairing flow", async () => {
-  const host = await createPairingOffer(HUB, seedA, http);
+  const host = await createPairingOffer(keysA, [HUB], http);
   const offer = parsePairingCode(host.code);
+  must(offer.identity_id === idA && offer.control_seq === 0, "the offer names the wrong identity or era");
   const poll = { ...http, intervalMs: 500, timeoutMs: 30_000 };
   const existing = (async () => {
     const claim = await awaitPairingClaim(host, poll);
-    const history = [{ conv_id: "smoke", message_id: "m1", sender: pubA, created_at: 1, content: "carried over" }];
-    await approvePairing(host, seedA, claim, { ...http, blobKey: derivePrefsBlobKey(masterSeedFromEntropy(seedA)), history });
+    const history = [{ conv_id: "smoke", message_id: "m1", sender: idA, created_at: 1, content: "carried over" }];
+    await approvePairing(host, keysA, claim, { ...http, blobKey: keysA.blobKey, history });
     return claim;
   })();
   const claimed = await claimPairing(offer, "smoke device D", { ...http, subkeySeed: generateSubkeySeed() });
@@ -178,42 +184,66 @@ await step("4a pairing flow", async () => {
   must(claim.fingerprint === claimed.fingerprint, "fingerprints differ");
   must(done.history?.[0]?.content === "carried over", `history: ${JSON.stringify(done.history)} ${done.historyError?.message ?? ""}`);
   must(done.blobKey, "no blob key handed over");
+  must(!done.keys.isMaster && done.keys.identityId === idA, "the paired device is not a linked device of A");
   paired = done;
   return `fingerprint ${claim.fingerprint}`;
 });
 await step("4b paired device login", async () => {
   must(paired, "no paired device");
-  const identity = deviceIdentity({ seed: paired.subkeySeed, subkeyCert: paired.cert });
-  D = client({ identity });
+  D = client({ identity: paired.keys });
   const s = await D.login();
-  must(s.canonicalPubkey === pubA, `canonical ${s.canonicalPubkey}; A's key ${pubA}, master ${masterA}`);
-  const certs = await listDeviceCerts(HUB, masterA, http);
-  must(certs.some((c) => c.subkey_pubkey === identity.publicKey), "the paired device is not in the device list");
-  return `canonical = A's account key (master ${masterA.slice(0, 12)} linked to it)`;
+  must(s.canonicalPubkey === idA, `canonical ${s.canonicalPubkey}; identity ${idA}`);
+  const certs = await listDeviceCerts(HUB, idA, http);
+  must(certs.some((c) => c.subkey_pubkey === paired.keys.publicKey), "the paired device is not in the device list");
+  return "canonical = the identity id";
+});
+const revokedSub = identityFromSeed(hex()).publicKey;
+await step("4c revocation by the master only", async () => {
+  const out = await revokeDevice(keysA, revokedSub, [HUB], http);
+  must(out.accepted.length === 1, `failed: ${out.failed.map((f) => f.error?.message)}`);
+  const revs = await listDeviceRevocations(HUB, idA, http);
+  must(revs.some((r) => r.subkey_pubkey === revokedSub && r.signature === out.entry.signature), `list: ${JSON.stringify(revs)}`);
+  let refused = false;
+  try {
+    await revokeDevice(paired.keys, revokedSub, [HUB], http);
+  } catch {
+    refused = true;
+  }
+  must(refused, "a linked device signed a revocation");
+  return `${revs.length} revocation(s)`;
 });
 await sleep(300);
 
-// 5. Home hub
-await step("5 home hub designation", async () => {
-  const list = await ensureHomeHubDesignation(HUB, seedA, http);
-  must(list, "ensureHomeHubDesignation published nothing for a fresh master");
-  const got = await getHomeHubDesignation(HUB, masterA, http);
-  must(got && got.sequence === list.sequence && got.signature === list.signature, `read back ${JSON.stringify(got)}`);
-  must(JSON.stringify(got.hubs) === JSON.stringify([HUB]), `hubs ${JSON.stringify(got.hubs)}`);
-  must((await ensureHomeHubDesignation(HUB, seedA, http)) === undefined, "second ensure published again");
-  return `hubs ${JSON.stringify(got.hubs)}`;
+// 5. Recovery, as far as one hub and no day-long wait allow: a policy of two
+// phrases, a request from a "lost device" proving both, the master cancelling it.
+await step("5 recovery policy, request, proofs, master cancel", async () => {
+  const phrases = [RecoveryPhrase.generate(), RecoveryPhrase.generate()];
+  const { policy, accepted } = await publishRecoveryPolicy(
+    keysA,
+    { threshold: 2, wait_seconds: 86400, home_hubs: await policyHubs([HUB], http), factors: phrases.map((p, i) => p.factor(`phrase-${i}`)) },
+    http,
+  );
+  must(accepted.length === 1, "the hub refused the policy");
+  const attempt = await startRecovery(idA, [HUB], { ...http, deviceLabel: "smoke recovery" });
+  for (const p of phrases) await attempt.provePhrase(p, http);
+  const view = await attempt.status(http);
+  must(view.proven_factor_ids.length === 2, `proven: ${JSON.stringify(view.proven_factor_ids)}`);
+  must(!view.vouch, "the hub vouched before the wait was over");
+  const out = await cancelRecovery(keysA, attempt.requestHash, [HUB], http);
+  must(out.accepted.length === 1, "the cancel was refused");
+  must((await attempt.status(http)).state === "cancelled", "the request is still open");
+  return `policy v${policy.sequence}, request ${attempt.requestId.slice(0, 8)} proven then cancelled`;
 });
 await sleep(300);
 
 // 6. Prefs blob
-await step("6 prefs blob sync", async () => {
-  const targets = await resolvePrefsTargets(HUB, masterA, http);
-  must(targets.length === 1 && targets[0] === HUB, `targets ${JSON.stringify(targets)}`);
-  const stale = new PrefsBlobSync({ ...http, entropy: seedA, targets });
-  const p1 = new PrefsBlobSync({ ...http, entropy: seedA, targets });
+await step("6 prefs blob sync, any linked device", async () => {
+  const targets = [HUB];
+  const stale = new PrefsBlobSync({ ...http, keys: keysA, targets });
+  const p1 = new PrefsBlobSync({ ...http, keys: keysA, targets });
   await p1.pull();
   must(await p1.push({ settings: { smoke: "v1" }, blocked_users: [] }), "first push refused");
-  const p2 = new PrefsBlobSync({ ...http, entropy: seedA, targets });
+  const p2 = new PrefsBlobSync({ ...http, keys: keysA, targets });
   const snap = await p2.pull();
   must(snap?.contents.settings?.smoke === "v1", `second client pulled ${JSON.stringify(snap)}`);
   const first = await stale.push({ settings: { smoke: "stale" } });
@@ -223,10 +253,11 @@ await step("6 prefs blob sync", async () => {
   must(again?.version === snap.version + 1 && again.contents.settings?.smoke === "v2", `after retry: ${JSON.stringify(again)}`);
   let pairedNote = "";
   if (paired?.blobKey) {
-    const pd = new PrefsBlobSync({ ...http, blobKey: paired.blobKey, masterPubkey: paired.cert.master_pubkey, targets });
+    const pd = new PrefsBlobSync({ ...http, keys: paired.keys, targets });
     const p = await pd.pull();
     must(p?.contents.settings?.smoke === "v2", `paired device pulled ${JSON.stringify(p)}`);
-    pairedNote = ", paired device reads it with the handed-over key";
+    must(await pd.push({ settings: { smoke: "v3" } }), "the paired device could not write");
+    pairedNote = ", the paired device reads and writes it";
   }
   return `v${snap.version} -> stale refused -> v${again.version}${pairedNote}`;
 });
@@ -236,6 +267,7 @@ await sleep(300);
 const seedB = hex();
 const B = client({ seed: seedB });
 const pubB = identityFromSeed(seedB).publicKey;
+const pubA = idA;
 const dmsA = A.dms();
 const dmsB = B.dms();
 let conv;
@@ -244,7 +276,7 @@ await step("7a publish device keys (the paired device's too)", async () => {
   await A.devices().start();
   await B.devices().start();
   if (D) await D.devices().start();
-  const own = await A.devices().list(masterA, { fresh: true });
+  const own = await A.devices().list(idA, { fresh: true });
   must(own.devices.length === (D ? 2 : 1), `A's account lists ${own.devices.length} devices`);
 });
 await step("7b A -> B, 3 ratchet messages", async () => {
@@ -285,7 +317,7 @@ await step("7d C writes to A's account, the paired device reads", async () => {
   must(got.length === 1 && got[0].sender === pubC, `D saw ${JSON.stringify(got.map((m) => m.sender))}`);
   must(texts[0] === "hi paired device", `D read ${JSON.stringify(texts)}`);
 });
-await step("7e paired device replies as the master, C reads", async () => {
+await step("7e paired device replies as the identity, C reads", async () => {
   must(dmsD && convDC, "no D conversation");
   const sent = await dmsD.sendText(convDC.id, "from the paired device");
   const got = (await dmsC.poll(convDC.id)).filter((m) => m.id === sent.id);
@@ -304,6 +336,7 @@ await step("7f paired device reads the A<->B conversation, A's own messages incl
 });
 await sleep(500);
 
+// 9 runs last: it moves the master role to D, so A stops signing.
 // 8. Events
 await step("8 typed message / dm / dm_typing frames", async () => {
   const stream = B.connect();
@@ -353,6 +386,24 @@ await step("8 typed message / dm / dm_typing frames", async () => {
   must(!problems.length, problems.join("; "));
   if (msgNote) throw new Fail(`dm/dm_typing OK; ${msgNote}`);
   return `message, dm, dm_typing all typed${unknown.length ? `; other unknown frames: ${[...new Set(unknown)].join(",")}` : ""}`;
+});
+
+// 9. Transfer: D offers to become master, A confirms, both see the new head.
+await step("9 transfer of the master role to the paired device", async () => {
+  must(paired, "no paired device");
+  const offered = await offerToBecomeMaster(paired.keys, [HUB], http);
+  must(offered.accepted.length === 1, "the hub refused the candidate");
+  const waiting = await controllerCandidates(keysA, [HUB], http);
+  const mine = waiting.find((c) => c.candidate_pubkey === offered.candidate.candidate_pubkey);
+  must(mine, `candidates: ${JSON.stringify(waiting)}`);
+  const out = await transferControl(keysA, mine, [HUB], http);
+  must(out.change?.lostMaster && !keysA.isMaster, "A is still the master");
+  const r = await refreshControl(paired.keys, [HUB], http);
+  must(r.change?.becameMaster && paired.keys.isMaster, "D did not become the master");
+  const chain = await getControlChain(HUB, idA, http);
+  must(chain?.sequence === 1 && chain.head.kind === "transfer", `head ${chain?.sequence}`);
+  must(chain.verifyCert(keysA.subkeyCert), "A's cert died with the transfer");
+  return "A is a linked device, D the master, both certs live";
 });
 
 console.log(`\n${results.filter((r) => r[1] === "PASS").length}/${results.length} passed, ${requests} HTTP requests`);

@@ -1,5 +1,6 @@
 import type { components } from "./generated/schema.js";
 import type { DeviceKeyRecord } from "./deviceWire.js";
+import type { ControlRecord } from "./control.js";
 import { HubError } from "./errors.js";
 import { pushSample, rttStats, type RttStats } from "./connectionStats.js";
 import { backoffDelay, type RetryOptions } from "./retry.js";
@@ -44,6 +45,8 @@ export interface VoiceParticipantInfo {
   deafened?: boolean;
   /** The record this participant joined with, verified by the hub; peers wrap the voice key to it. Absent for a keyless join. */
   device_record?: DeviceKeyRecord;
+  /** The control chain the joiner presented with the record, when it did; peers check the record against it and their pin. */
+  device_chain?: ControlRecord[];
 }
 
 export interface VoiceRosterEntry {
@@ -100,8 +103,34 @@ export type KnownEvent =
   | { type: "dm"; conversation_id: string; sender: string; sender_name: string | null; content: string; timestamp: number }
   | { type: "dm_typing"; conversation_id: string; sender: string; sender_name: string | null; typing: boolean }
   | { type: "dm_member_changed"; conversation_id: string; added: string[]; removed: string[] }
-  /** A master's list of device DM keys changed: refetch it. */
+  /** An identity's list of device DM keys changed: refetch it. `master` is the identity id (the hub keeps the old field name). */
   | { type: "dm_devices_changed"; master: string }
+  /** The identity's control chain moved (a transfer, a recovery or a new controller): re-read it from the home hubs. Sent to the identity's own sessions. */
+  | { type: "identity_control_changed"; identity_id: string; sequence: number }
+  /** A recovery request exists for this identity: the master shows Cancel, a linked device shows the request and who can cancel it. */
+  | {
+      type: "identity_recovery_requested";
+      identity_id: string;
+      request_id: string;
+      request_hash: string;
+      running_hub: string;
+      device_label: string;
+      opened_at: number;
+      wait_ends_at: number | null;
+    }
+  /** This member is a recovery guardian of `identity_id` and a request needs their approval. A hint: fetch the request from the running hub first. */
+  | {
+      type: "recovery_approval_requested";
+      friend_id: string;
+      identity_id: string;
+      request_id: string;
+      request_hash: string;
+      factor_id: string;
+      salt: string;
+      running_hub_url: string;
+      device_label: string;
+      opened_at: number;
+    }
   | { type: "forum_event"; channel_id: string; event: Record<string, unknown> }
   | { type: "poll_vote_updated"; channel_id: string; poll_id: string; totals: Record<string, number> }
   | {
@@ -240,6 +269,9 @@ const KNOWN_TYPES = new Set<string>([
   "dm_typing",
   "dm_member_changed",
   "dm_devices_changed",
+  "identity_control_changed",
+  "identity_recovery_requested",
+  "recovery_approval_requested",
   "forum_event",
   "poll_vote_updated",
   "soundboard_played",
@@ -323,7 +355,7 @@ export type ClientMessage =
   | { type: "app_join"; app_id: string; channel_id: string }
   | { type: "app_dismiss"; channel_id: string }
   | { type: "mini_app_message"; app_id: string; channel_id: string; payload: string; to_pubkey?: string }
-  | { type: "voice_join"; channel_id: string; device_record?: DeviceKeyRecord }
+  | { type: "voice_join"; channel_id: string; device_record?: DeviceKeyRecord; device_chain?: ControlRecord[] }
   | { type: "voice_leave"; channel_id: string }
   | { type: "voice_watch"; channel_id: string }
   | { type: "voice_unwatch" }

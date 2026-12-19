@@ -167,7 +167,8 @@ describe("PrefsBlobSync", () => {
     blobs.set(A, buildPrefsBlob("01".repeat(32), 5, encryptPrefsBlob({ blocked_users: [], voice_settings: {} }, key)));
     expect(await sync.pull()).toBeNull();
     const good = buildPrefsBlob(masterSeedFromEntropy(entropy), 5, encryptPrefsBlob({ blocked_users: [], voice_settings: {} }, key));
-    blobs.set(A, { ...good, ciphertext_hex: good.ciphertext_hex.slice(0, -2) + "00" });
+    const lastByte = parseInt(good.ciphertext_hex.slice(-2), 16) ^ 0xff;
+    blobs.set(A, { ...good, ciphertext_hex: good.ciphertext_hex.slice(0, -2) + lastByte.toString(16).padStart(2, "0") });
     expect(await sync.pull()).toBeNull();
   });
 

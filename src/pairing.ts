@@ -1,14 +1,17 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { deviceIdentity, type Identity, type SubkeyCert } from "./auth.js";
+import type { SubkeyCert } from "./auth.js";
 import { bytesToHex, seedBytes } from "./bytes.js";
-import { verifySubkeyCert } from "./dmCrypto.js";
+import { isPubkeyHex, type ControlChain } from "./control.js";
+import { getControlChain } from "./controlRest.js";
+import type { KeyStore } from "./deviceKeys.js";
+import { toEveryHub } from "./devices.js";
 import { WavvonError, HubUnavailableError } from "./errors.js";
+import { NoHomeHubError } from "./identityControl.js";
 import { deviceFingerprint } from "./fingerprint.js";
 import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { IdentityKeys } from "./identityKeys.js";
 import {
   buildPairingClaim,
-  buildPairingOffer,
-  buildSubkeyCert,
   verifyPairingOffer,
   type PairingClaim,
   type PairingComplete,
@@ -17,10 +20,10 @@ import {
 } from "./identityWire.js";
 import { unwrapBlobKey, wrapBlobKey } from "./ecies.js";
 import { downloadHistory, openHistory, sealHistory, uploadHistory, type HistoryMessage } from "./history.js";
-import { masterSeedFromEntropy } from "./master.js";
 
-// multi-device.md. All calls go to an explicit hub and carry no session: the
-// offer and the claim carry their own signatures and the token gates the rest.
+// multi-device.md, identity-control.md §8. Only the master links a device. All
+// calls go to an explicit hub and carry no session: the offer and the claim
+// carry their own signatures and the token gates the rest.
 
 export type PairingErrorKind = "invalid_code" | "expired" | "unreachable" | "wrong_identity" | "timeout" | "aborted";
 
@@ -82,6 +85,32 @@ async function pollStatus(
   }
 }
 
+async function pollStatusAny(
+  hubs: readonly string[],
+  token: string,
+  done: (s: PairingStatus) => boolean,
+  opts: PairingPollOptions,
+): Promise<{ hubUrl: string; status: PairingStatus }> {
+  if (hubs.length === 1) return { hubUrl: hubs[0]!, status: await pollStatus(hubs[0]!, token, done, opts) };
+  const sleep = opts.sleep ?? realSleep;
+  const deadline = Date.now() + (opts.timeoutMs ?? 320_000);
+  for (;;) {
+    if (opts.signal?.aborted) throw new PairingError("aborted");
+    for (const hubUrl of hubs) {
+      let status: PairingStatus | undefined;
+      try {
+        status = await getPairingStatus(hubUrl, token, opts);
+      } catch (e) {
+        if (!(e instanceof HubUnavailableError)) continue;
+      }
+      if (status?.state === "expired") throw new PairingError("expired");
+      if (status && done(status)) return { hubUrl, status };
+    }
+    if (Date.now() >= deadline) throw new PairingError("timeout");
+    await sleep(opts.intervalMs ?? 2000);
+  }
+}
+
 export function generatePairingToken(): string {
   return bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
 }
@@ -97,12 +126,13 @@ export interface PairingHost {
   offer: PairingOffer;
   /** The pairing code to show: the signed offer, verbatim JSON. */
   code: string;
+  /** The first home hub that took the offer. */
   hubUrl: string;
+  /** Every home hub that took it: the new device claims on one of them. */
+  hubs: string[];
 }
 
 export interface CreatePairingOfferOptions extends HubCallOptions {
-  /** Hubs the new device may claim on. Default: just `hub`. */
-  homeHubs?: string[];
   /** Seconds the offer lives. Default 300. */
   ttlSeconds?: number;
   now?: number;
@@ -110,25 +140,28 @@ export interface CreatePairingOfferOptions extends HubCallOptions {
 }
 
 /**
- * Existing device, step 1: signs an offer as the master and posts it to
- * `hub`. `entropy` is the seed of the identity that holds the master.
+ * Master, step 1: signs an offer against the head and posts it to every home
+ * hub (the new device may claim on any). `homeHubs` is the identity's home hub
+ * list: linking needs one (`NoHomeHubError` when it is empty). Throws when no
+ * hub took the offer.
  */
 export async function createPairingOffer(
-  hub: HubTarget,
-  entropy: string | Uint8Array,
+  keys: IdentityKeys,
+  homeHubs: readonly string[],
   opts: CreatePairingOfferOptions = {},
 ): Promise<PairingHost> {
-  const hubUrl = hubUrlOf(hub);
+  const hubs = homeHubs.map((h) => hubUrlOf(h));
+  if (!hubs.length) throw new NoHomeHubError();
   const issuedAt = opts.now ?? Math.floor(Date.now() / 1000);
-  const offer = buildPairingOffer(
-    masterSeedFromEntropy(entropy),
-    opts.homeHubs ?? [hubUrl],
-    opts.token ?? generatePairingToken(),
+  const offer = keys.signPairingOffer({
+    homeHubs: hubs,
+    pairingToken: opts.token ?? generatePairingToken(),
     issuedAt,
-    issuedAt + (opts.ttlSeconds ?? 300),
-  );
-  await postPairingOffer(hubUrl, offer, opts);
-  return { offer, code: JSON.stringify(offer), hubUrl };
+    expiresAt: issuedAt + (opts.ttlSeconds ?? 300),
+  });
+  const out = await toEveryHub(hubs, (hub) => postPairingOffer(hub, offer, opts));
+  if (!out.accepted.length) throw out.failed[0]?.error ?? new PairingError("unreachable");
+  return { offer, code: JSON.stringify(offer), hubUrl: out.accepted[0]!, hubs: out.accepted };
 }
 
 export interface PairingClaimInfo {
@@ -138,17 +171,22 @@ export interface PairingClaimInfo {
   fingerprint: string;
 }
 
-/** Existing device, step 2: waits for the new device's claim. Throws `PairingError` on expiry, timeout or abort. */
+/**
+ * Master, step 2: waits for the new device's claim on any home hub that took
+ * the offer. Throws `PairingError` on expiry, timeout or abort.
+ */
 export async function awaitPairingClaim(host: PairingHost, opts: PairingPollOptions = {}): Promise<PairingClaimInfo> {
-  const s = await pollStatus(host.hubUrl, host.offer.pairing_token, (x) => x.state === "claimed", opts);
-  if (s.state !== "claimed") throw new PairingError("wrong_identity");
-  return { subkeyPubkey: s.subkey_pubkey, deviceLabel: s.device_label, fingerprint: deviceFingerprint(s.subkey_pubkey) };
+  const hubs = host.hubs?.length ? host.hubs : [host.hubUrl];
+  const s = await pollStatusAny(hubs, host.offer.pairing_token, (x) => x.state === "claimed", opts);
+  if (s.status.state !== "claimed") throw new PairingError("wrong_identity");
+  host.hubUrl = s.hubUrl;
+  return { subkeyPubkey: s.status.subkey_pubkey, deviceLabel: s.status.device_label, fingerprint: deviceFingerprint(s.status.subkey_pubkey) };
 }
 
 export interface ApprovePairingOptions extends HubCallOptions {
   now?: number;
-  /** A prefs-blob key (`derivePrefsBlobKey`) to hand over too; otherwise the new device starts fresh. */
-  blobKey?: Uint8Array;
+  /** The prefs-blob key to hand over. Default: the one `keys` holds; pass `null` to hand none. */
+  blobKey?: Uint8Array | null;
   /**
    * "Transfer message history?": what this device can show of every
    * conversation, sealed and handed to the new device through the hub. Omit
@@ -157,40 +195,46 @@ export interface ApprovePairingOptions extends HubCallOptions {
   history?: HistoryMessage[];
   /** Keep attachments in the history bundle. Default true; drop them when the bundle would be too large. */
   includeAttachments?: boolean;
+  /**
+   * The idle limit the user chose in the link dialog, in days (0 = never).
+   * Kept in `store` (the one `Devices` uses) until the new device publishes
+   * its record; the master's `Devices` then signs it. Without a choice it
+   * signs `DEFAULT_IDLE_DAYS`.
+   */
+  idleDays?: number;
+  store?: KeyStore;
 }
 
 /**
- * Existing device, step 3, after the user has matched the fingerprints:
- * issues the new device a master-signed cert and, when asked, uploads the
- * message history sealed under a fresh key wrapped for the new device. The
- * new device makes its own DM key. Returns the cert.
+ * Master, step 3, after the user has matched the fingerprints: issues the new
+ * device a cert in the head's era and, when asked, uploads the message
+ * history sealed under a fresh key wrapped for the new device. The new device
+ * makes its own DM key. Returns the cert.
  */
 export async function approvePairing(
   host: PairingHost,
-  entropy: string | Uint8Array,
+  keys: IdentityKeys,
   claim: Pick<PairingClaimInfo, "subkeyPubkey" | "deviceLabel">,
   opts: ApprovePairingOptions = {},
 ): Promise<SubkeyCert> {
-  const cert = buildSubkeyCert({
-    masterSeed: masterSeedFromEntropy(entropy),
-    subkeyPubkey: claim.subkeyPubkey,
-    deviceLabel: claim.deviceLabel,
+  const cert = keys.issueCert(claim.subkeyPubkey, claim.deviceLabel, {
     issuedAt: opts.now ?? Math.floor(Date.now() / 1000),
-    notAfter: null,
     fallbackHubs: [host.hubUrl],
   });
+  if (opts.idleDays !== undefined && opts.store) await opts.store.set(`idle/pending/${claim.subkeyPubkey}`, String(opts.idleDays));
   let history: { wrapped_history_key_hex: string; history_sha256: string } | undefined;
   if (opts.history) {
     const sealed = await sealHistory(opts.history, { includeAttachments: opts.includeAttachments });
     await uploadHistory(host.hubUrl, host.offer.pairing_token, sealed.bundle, opts);
     history = { wrapped_history_key_hex: wrapBlobKey(sealed.key, claim.subkeyPubkey), history_sha256: sealed.sha256 };
   }
+  const blobKey = opts.blobKey === null ? undefined : (opts.blobKey ?? keys.blobKey);
   await postPairingComplete(
     host.hubUrl,
     {
       pairing_token: host.offer.pairing_token,
       cert,
-      wrapped_blob_key_hex: opts.blobKey ? wrapBlobKey(opts.blobKey, claim.subkeyPubkey) : "",
+      wrapped_blob_key_hex: blobKey ? wrapBlobKey(blobKey, claim.subkeyPubkey) : "",
       ...history,
     },
     opts,
@@ -200,15 +244,25 @@ export async function approvePairing(
 
 // --- New device ---
 
-/** Reads and checks a pairing code: JSON, a valid master signature, not expired. Throws `PairingError`. */
+/**
+ * Reads a pairing code: JSON of the right shape, not expired. Throws
+ * `PairingError`. The signature is checked by `claimPairing` against the
+ * identity's chain, which it reads first.
+ */
 export function parsePairingCode(code: string, now = Date.now()): PairingOffer {
   let offer: PairingOffer;
   try {
     offer = JSON.parse(code.trim()) as PairingOffer;
-    if (!offer?.pairing_token || !offer.master_pubkey || !Array.isArray(offer.home_hubs) || !offer.home_hubs.length) {
+    if (
+      !offer?.pairing_token ||
+      !isPubkeyHex(offer.identity_id) ||
+      !Number.isSafeInteger(offer.control_seq) ||
+      typeof offer.head_hash !== "string" ||
+      !Array.isArray(offer.home_hubs) ||
+      !offer.home_hubs.length
+    ) {
       throw new Error("bad code");
     }
-    if (!verifyPairingOffer(offer)) throw new Error("bad signature");
   } catch {
     throw new PairingError("invalid_code");
   }
@@ -218,6 +272,8 @@ export function parsePairingCode(code: string, now = Date.now()): PairingOffer {
 
 export interface ClaimedPairing {
   offer: PairingOffer;
+  /** The chain the offer verified under (read from the claiming hub, self-certifying from the id in the code). */
+  chain: ControlChain;
   subkeySeed: string;
   subkeyPubkey: string;
   deviceLabel: string;
@@ -228,9 +284,12 @@ export interface ClaimedPairing {
 }
 
 /**
- * New device, step 1: claims the offer on its first reachable home hub with a
- * fresh subkey (any of them can take it, so one hostile or down hub does not
- * block pairing). Throws `PairingError("unreachable")` when none does.
+ * New device, step 1: on its first reachable home hub, reads the identity's
+ * chain, checks the offer was signed by the head's controller against that
+ * head, and claims it with a fresh subkey (any home hub can take it, so one
+ * hostile or down hub does not block pairing). Throws
+ * `PairingError("wrong_identity")` when no hub serves a chain the offer
+ * verifies under, `PairingError("unreachable")` when none answers.
  */
 export async function claimPairing(
   offer: PairingOffer,
@@ -241,21 +300,33 @@ export async function claimPairing(
   const subkeyPubkey = bytesToHex(ed25519.getPublicKey(seedBytes(seed)));
   const label = deviceLabel.trim() || "New device";
   const claim = buildPairingClaim(seed, offer.pairing_token, subkeyPubkey, label);
+  let mismatch = false;
   for (const hubUrl of offer.home_hubs) {
+    let chain: ControlChain | null;
+    try {
+      chain = await getControlChain(hubUrl, offer.identity_id, opts);
+    } catch {
+      continue;
+    }
+    if (!chain || !verifyPairingOffer(offer, chain)) {
+      mismatch = true;
+      continue;
+    }
     try {
       await postPairingClaim(hubUrl, claim, opts);
     } catch {
       continue;
     }
-    return { offer, subkeySeed: seed, subkeyPubkey, deviceLabel: label, hubUrl: hubUrl.replace(/\/+$/, ""), fingerprint: deviceFingerprint(subkeyPubkey) };
+    return { offer, chain, subkeySeed: seed, subkeyPubkey, deviceLabel: label, hubUrl: hubUrl.replace(/\/+$/, ""), fingerprint: deviceFingerprint(subkeyPubkey) };
   }
-  throw new PairingError("unreachable");
+  throw new PairingError(mismatch ? "wrong_identity" : "unreachable");
 }
 
 export interface PairedDevice {
-  subkeySeed: string;
+  /** This device's keys: a linked device of the identity, ready to log in. Persist `keys.toJSON()`. */
+  keys: IdentityKeys;
   cert: SubkeyCert;
-  /** The prefs-blob key, when the other device handed it over. */
+  /** The prefs-blob key, when the master handed it over (also stored in `keys`). */
   blobKey?: Uint8Array;
   /**
    * The message history the other device sent, checked against its hash:
@@ -264,25 +335,20 @@ export interface PairedDevice {
   history?: HistoryMessage[];
   /** Why history that was sent could not be read; pairing still stands. */
   historyError?: Error;
-  /** A login-ready Identity: the device key, presenting the cert. */
-  identity(): Identity;
 }
 
 /**
- * New device, step 2: waits for the existing device to approve, then checks
- * what came back. The cert must name the master the code named and this
- * device's subkey with a valid signature: the hub must not pick which identity
- * this device joins. Throws `PairingError("wrong_identity")` otherwise.
+ * New device, step 2: waits for the master to approve, then checks what came
+ * back. The cert must name the identity the code named and this device's
+ * subkey, signed by the head's controller: the hub must not pick which
+ * identity this device joins. Throws `PairingError("wrong_identity")`
+ * otherwise.
  */
 export async function awaitPairingComplete(claimed: ClaimedPairing, opts: PairingPollOptions = {}): Promise<PairedDevice> {
   const s = await pollStatus(claimed.hubUrl, claimed.offer.pairing_token, (x) => x.state === "complete", opts);
   if (s.state !== "complete") throw new PairingError("wrong_identity");
   const { cert } = s;
-  if (
-    cert.master_pubkey !== claimed.offer.master_pubkey ||
-    cert.subkey_pubkey !== claimed.subkeyPubkey ||
-    !verifySubkeyCert(cert)
-  ) {
+  if (cert.identity_id !== claimed.offer.identity_id || cert.subkey_pubkey !== claimed.subkeyPubkey || !claimed.chain.verifyCert(cert)) {
     throw new PairingError("wrong_identity");
   }
   let blobKey: Uint8Array | undefined;
@@ -305,12 +371,12 @@ export async function awaitPairingComplete(claimed: ClaimedPairing, opts: Pairin
       historyError = e instanceof Error ? e : new Error(String(e));
     }
   }
-  return {
+  const keys = await IdentityKeys.fromPairing({
     subkeySeed: claimed.subkeySeed,
     cert,
+    control: claimed.chain.records,
+    deviceLabel: claimed.deviceLabel,
     blobKey,
-    history,
-    historyError,
-    identity: () => deviceIdentity({ seed: claimed.subkeySeed, subkeyCert: cert }),
-  };
+  });
+  return { keys, cert, blobKey, history, historyError };
 }

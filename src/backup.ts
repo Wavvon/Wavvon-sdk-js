@@ -6,15 +6,20 @@ import { kdfParamsAcceptable } from "./kdfBounds.js";
 
 // The cross-platform identity backup (settings-ia.md 4a): one account per
 // file, Argon2id then AES-256-GCM. The desktop's Rust side writes the same
-// bytes; test/backup.test.ts pins one envelope both sides assert.
+// bytes; test/backup.test.ts pins one envelope both sides assert. Under
+// identity control (identity-recovery-guardians.md) the file restores no key:
+// it says which identity and where its home hubs are, the starting point of a
+// recovery.
 export const BACKUP_FILE_EXTENSION = ".wavvon-backup";
 
 export const BACKUP_KDF_PARAMS = { m: 65536, t: 3, p: 1 } as const;
 
 export interface BackupAccount {
   label: string;
-  /** The identity's 32-byte seed, hex. */
-  secret_key_hex: string;
+  /** The identity id. */
+  identity_id: string;
+  /** The home hubs the user chose, by URL: where a recovery starts. */
+  home_hubs: string[];
 }
 
 export interface BackupEnvelope {
@@ -84,10 +89,16 @@ export async function decryptBackup(fileText: string, passphrase: string): Promi
   } catch {
     throw new BackupError("decrypt_failed");
   }
-  if (!account || typeof account.label !== "string" || typeof account.secret_key_hex !== "string") {
-    throw new BackupError("decrypt_failed");
+  if (
+    !account ||
+    typeof account.label !== "string" ||
+    typeof account.identity_id !== "string" ||
+    !Array.isArray(account.home_hubs) ||
+    !account.home_hubs.every((h) => typeof h === "string")
+  ) {
+    throw new BackupError("unsupported_backup_format");
   }
-  return { label: account.label, secret_key_hex: account.secret_key_hex };
+  return { label: account.label, identity_id: account.identity_id, home_hubs: account.home_hubs };
 }
 
 export function suggestBackupFilename(label: string, now = new Date()): string {

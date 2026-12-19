@@ -3,7 +3,7 @@
 Guidance for working in this repo: `@wavvon/sdk`, the TypeScript SDK for
 programs (bots and apps) that talk to a Wavvon hub. The design is
 [sdk.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk.md); this is
-its tier 1 plus the tier-2 identity layer (devices, pairing, recovery, backup, home hubs). Hub code lives in
+its tier 1 plus the tier-2 identity layer (control chain, devices, pairing, recovery, backup, home hubs). Hub code lives in
 [Wavvon-server](https://github.com/Wavvon/Wavvon-server), the REST spec and
 protocol docs in [Wavvon-docs](https://github.com/Wavvon/Wavvon-docs).
 
@@ -43,8 +43,8 @@ GitHub Actions workflow files: explain choices in the commit message.
      `Devices`: this install's random X25519 device key in the `KeyStore`,
      publication on every home hub, seen reports, the idle setting, device
      lists verified client-side (a hub may hide a device, never add one), the
-     master and device pins and their notices, and giving itself up when
-     detached; `dm.ts`/`dmCrypto.ts` envelope v3 (body sealed once, one slot
+     identity pins (id, chain sequence, head hash) and device pins with their
+     notices, the master's idle limits, and giving itself up when detached; `dm.ts`/`dmCrypto.ts` envelope v3 (body sealed once, one slot
      per device through a ratchet per device pair); `history.ts` the history
      bundle handed over at pairing; `voice.ts` the voice room
      (sdk-voice.md: crypto, keys wrapped to the device each listener joined with, pacing, events), `voiceTransport.ts` the transport
@@ -52,7 +52,7 @@ GitHub Actions workflow files: explain choices in the commit message.
      `voiceTransportWerift.ts` (Node, optional peer dependency loaded on join
      through a variable specifier so no bundler pulls it; `test/voiceBundle.test.ts`
      guards that), `voiceTransportSelect.ts`; `voiceOps.ts` the floor, pins and kick REST calls; `streamRtc.ts` screen shares through the hub and `cameraMesh.ts` peer-to-peer cameras (browser only, both on `rtcSignal.ts`); `voiceSealer.ts` the worker-safe frame sealer (entry `@wavvon/sdk/voice-sealer`, Uint8Array only, guarded by `test/voiceBundle.test.ts`).
-   - Tier 2 identity: `master.ts` master seed / ECIES scalar / prefs key, `identityWire.ts` cert, revocation, pairing and recovery bytes, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert REST, `recovery.ts` recovery REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages, `homeHub.ts` the home-hub designation, `prefsBlob.ts` the encrypted prefs blob and `PrefsBlobSync` (pull/push protocol, no app state). Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating). The one exception is `registerDeviceCert`/`ensureSelfDeviceCert`: the hub requires the session of the very key the cert names, so they take a logged-in `WavvonClient`, not a URL. Vectors: `test/identityVectors.test.ts`.
+   - Tier 2 identity (identity-control.md and its companions): `control.ts` the control chain (records, verification, eras, pins, the fork rule, `compareChains`), `controlRest.ts` reading it from several hubs (rollback refused, hubs behind flagged) and controller candidates, `identityKeys.ts` `IdentityKeys`, this device's key file and every signature the master or a linked device makes (a program identity: one device, no recovery), `identityControl.ts` the actions (home hubs, refresh, transfer), `identityWire.ts` cert, revocation and pairing bytes, `recoveryWire.ts` policy, request, proofs, vouch, cancel, guardian bytes and `RecoveryPhrase`, `webauthn.ts` passkey assertions, `recovery.ts` recovery REST (requester: `RecoveryAttempt`; master: policy, guardians, cancel; friends and admins), `dhScalar.ts` the X25519 scalar of an Ed25519 seed, `ecies.ts` wrapped secrets, `pairing.ts` both sides of pairing, `devices.ts` cert and revocation REST, `backup.ts`/`archive.ts` Argon2id + AES-GCM files, `phrase.ts` BIP39, `handover.ts` web-build handover messages, `homeHub.ts` the home hub list, `prefsBlob.ts` the encrypted prefs blob and `PrefsBlobSync` (any linked device; pull/push protocol, no app state). Nothing here acts on its own: no home hub, policy or transfer happens unless the program calls it. Their REST calls use `hubHttp.ts` (no session: the envelopes are self-authenticating); TOTP, passkey registration, friends and admin decisions need the identity's session and take a `WavvonClient`. Vectors: `test/identityVectors.test.ts`, with `test/controlVectors.ts` rebuilding the vectors' chain.
 3. **Conformance** - `test/conformance.test.ts` reads Wavvon-server
    `crates/identity/wire-vectors.json` (default path `../../server/...`, or
    `WAVVON_WIRE_VECTORS`). Strings starting with `@` refer to `fixtures`. It
@@ -82,10 +82,14 @@ GitHub Actions workflow files: explain choices in the commit message.
   format: signed bytes come from wire-format.md and the vectors; a new one is
   a server-side change first. Never model a bot as an account or send
   `is_bot`. The identity layer builds and verifies the
-  master-signed envelopes (`identityWire.ts`, `pairing.ts`); a device identity
-  *presents* a subkey cert, and `Dms` is pointed at the hub the
-  program chooses. E2E DMs (`dm.ts`, `dmCrypto.ts`) never fall back to
-  plaintext: that is the explicit `sendPlaintext`.
+  controller-signed envelopes against the control chain, never against a key
+  a hub hands over; a device *presents* its subkey cert and the chain, and
+  `Dms` is pointed at the hub the program chooses. No backward
+  compatibility with pre-control identities. E2E DMs (`dm.ts`,
+  `dmCrypto.ts`) never fall back to plaintext: that is the explicit
+  `sendPlaintext`.
+- **Nothing automatic.** The SDK exposes actions (home hubs, policy,
+  transfer, unlink, idle limits); the program decides when to call them.
 
 Code is authoritative over docs. When they disagree, follow the hub code and
 report the doc bug to Wavvon-docs.
@@ -127,10 +131,11 @@ hub takes no trickle).
 
 `test/smoke-tier2.mjs` (`npm run smoke:tier2`, after `npm run build`) drives the
 tier-2 identity layer against a running hub that is not invite-only (or give
-`WAVVON_SMOKE_INVITE`): session adoption, proof of work, self device cert and
-revocation, pairing, home hub, prefs blob sync, ratchet DMs between three
-identities including a paired device whose canonical key is not its master, and
-the typed socket frames. It uses fresh random identities and spaces its
+`WAVVON_SMOKE_INVITE`): session adoption, proof of work, a master login with
+its chain, no home hub until one is named, pairing, revocation, a recovery
+request proven and cancelled by the master, prefs blob sync from both devices,
+ratchet DMs between three identities including a linked device, the typed
+socket frames, and last a transfer of the master role. It uses fresh random identities and spaces its
 requests under the hub's per-IP limiter. Every device of a user reads every
 message sent after it was linked, its own other devices' included.
 

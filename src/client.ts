@@ -95,7 +95,7 @@ export interface WavvonClientOptions {
   /** Defaults to globalThis.WebSocket (Node >= 22, browsers). */
   WebSocket?: WebSocketCtor;
   /**
-   * Where this install's device DM key, the master and device pins and the
+   * Where this install's device DM key, the identity and device pins and the
    * ratchet sessions live (DMs and voice). Default: in memory, so the program
    * is a new device on every start. Persist it to stay the same device.
    */

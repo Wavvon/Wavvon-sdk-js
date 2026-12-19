@@ -31,10 +31,13 @@ const transport: VoiceTransport = {
 };
 
 const mySecret = new Uint8Array(32).fill(7);
-const myRecord = { device_id: "aa".repeat(16), dh_pubkey_hex: bytesToHex(x25519.getPublicKey(mySecret)) } as DeviceKeyRecord;
+const myRecord = { identity_id: "me", device_id: "aa".repeat(16), dh_pubkey_hex: bytesToHex(x25519.getPublicKey(mySecret)) } as DeviceKeyRecord;
 const peerSecret = new Uint8Array(32).fill(9);
-const peerRecord = { device_id: "bb".repeat(16), dh_pubkey_hex: bytesToHex(x25519.getPublicKey(peerSecret)) } as DeviceKeyRecord;
-const client = { canonicalPubkey: "me", identity: { publicKey: "me" } } as unknown as WavvonClient;
+const peerRecord = { identity_id: "peer", device_id: "bb".repeat(16), dh_pubkey_hex: bytesToHex(x25519.getPublicKey(peerSecret)) } as DeviceKeyRecord;
+const myChain = [{ identity_id: "me", sequence: 0 }];
+const peerChain = [{ identity_id: "peer", sequence: 0 }];
+const client = { canonicalPubkey: "me", identity: { publicKey: "me", controlChain: myChain } } as unknown as WavvonClient;
+const presented: unknown[] = [];
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
 async function until(sent: Frame[], type: string, count: number) {
@@ -50,7 +53,7 @@ afterEach(() => {
 
 async function joined(state: "ok" | "blocked", peer: Frame) {
   const s = fakeStream();
-  const devices = { ownSecret: async () => mySecret, checkPresented: async () => state } as unknown as Devices;
+  const devices = { ownSecret: async () => mySecret, checkPresented: async (_rec: unknown, chain: unknown) => (presented.push(chain), state) } as unknown as Devices;
   const voice = new Voice(client, s.stream, "room", devices, myRecord, { ownsStream: false, transport });
   rooms.push(voice);
   const started = voice.start();
@@ -73,15 +76,25 @@ async function events(voice: Voice, n = 20): Promise<VoiceEvent[]> {
 
 describe("voice keys on device keys", () => {
   it("sends the device record on join and wraps the sender key to the device each peer joined with", async () => {
-    const { sent } = await joined("ok", { public_key: "peer", sender_id: 2, device_record: peerRecord });
+    presented.length = 0;
+    const { sent } = await joined("ok", { public_key: "peer", sender_id: 2, device_record: peerRecord, device_chain: peerChain });
     expect(sent.find((m) => m.type === "voice_join")?.device_record).toBe(myRecord);
+    expect(sent.find((m) => m.type === "voice_join")?.device_chain).toEqual(myChain);
     await until(sent, "voice_key_offer", 1);
     const offer = sent.find((m) => m.type === "voice_key_offer") as { bundles: { recipient_pubkey: string; recipient_device_id: string; ciphertext_hex: string; nonce_hex: string }[] };
     expect(offer.bundles).toHaveLength(1);
     const b = offer.bundles[0]!;
     expect(b).toMatchObject({ recipient_pubkey: "peer", recipient_device_id: peerRecord.device_id });
+    expect(presented).toEqual([peerChain]);
     const k = voiceKeyUnwrap(x25519.getSharedSecret(peerSecret, hexToBytes(myRecord.dh_pubkey_hex)), "room", hexToBytes(b.ciphertext_hex), hexToBytes(b.nonce_hex));
     expect(k.senderKey).toHaveLength(32);
+  });
+
+  it("skips a peer whose record names another identity", async () => {
+    const { voice, sent } = await joined("ok", { public_key: "peer", sender_id: 2, device_record: { ...peerRecord, identity_id: "someone" } });
+    const evs = await events(voice);
+    expect(evs.some((e) => e.type === "key_skipped" && e.publicKey === "peer")).toBe(true);
+    expect(sent.filter((m) => m.type === "voice_key_offer")).toHaveLength(0);
   });
 
   it("skips a peer whose device key changed, and a keyless peer, with nothing wrapped to them", async () => {

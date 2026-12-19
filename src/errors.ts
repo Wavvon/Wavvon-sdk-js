@@ -74,26 +74,10 @@ export class RecipientHasNoDevicesError extends WavvonError {
 }
 
 /**
- * The devices served for `pubkey` belong to a different master than the one
- * pinned on first use. Nothing is encrypted to it and nothing it sends is read
- * until the program calls `acceptMaster`.
- */
-export class MasterChangedError extends WavvonError {
-  override name = "MasterChangedError";
-  constructor(
-    readonly pubkey: string,
-    readonly pinned: string,
-    readonly fetched: string,
-  ) {
-    super(`the identity behind ${pubkey} changed since it was pinned`);
-  }
-}
-
-/**
  * This device was unlinked: its home hubs detached it after it went unused for
- * longer than its idle setting, or it was retired. Its DM key is deleted. A
- * paired device (`mustRelink`) has to be linked again; an install that holds
- * the phrase gets a fresh device on its next publication.
+ * longer than its idle limit, it was retired or unlinked, or a recovery ended
+ * its era. Its DM key is deleted. A linked device (`mustRelink`) has to be
+ * linked again from the master.
  */
 export class DeviceDetachedError extends WavvonError {
   override name = "DeviceDetachedError";
@@ -131,7 +115,7 @@ export type DmErrorKind =
   | "not_for_this_device"
   | "unknown_device"
   | "device_blocked"
-  | "master_changed"
+  | "identity_conflict"
   | "devices_changed"
   | "malformed"
   | "decryption_failed"

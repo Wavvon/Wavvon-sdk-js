@@ -48,10 +48,13 @@ import {
   identityFromSeed,
   outgoingWebhookSigningKey,
   subkeyCertSigningBytes,
+  verifyControlChain,
   verifyDispatch,
+  type SubkeyCert,
   verifyOutgoingWebhook,
   webhookDeliverySigningBytes,
 } from "../src/index.js";
+import { vectorChain } from "./controlVectors.js";
 
 const path = resolve(process.env.WAVVON_WIRE_VECTORS ?? "../../server/crates/identity/wire-vectors.json");
 const present = existsSync(path);
@@ -186,7 +189,7 @@ describe.runIf(present)("tier-1 conformance (wire-vectors.json)", () => {
 });
 
 describe.runIf(present)("full-client conformance (wire-vectors.json)", () => {
-  it("subkey_cert: signing bytes and master signature", () => {
+  it("subkey_cert: signing bytes and the controller signature", () => {
     const file = JSON.parse(readFileSync(path, "utf8")) as VectorFile;
     const v = resolveRefs(file.vectors.subkey_cert!, file.fixtures) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
     const bytes = subkeyCertSigningBytes(v.inputs);
@@ -212,75 +215,80 @@ describe.runIf(present)("full-client conformance (wire-vectors.json)", () => {
     expect(sign(i.signer_seed, b2)).toBe(v2.signature);
   });
 
-  const certFor = (seedHex: string, masterSeed: string) => {
-    const cert = vector("subkey_cert");
-    expect(identityFromSeed(seedHex).publicKey).toBe(cert.inputs.subkey_pubkey);
-    expect(identityFromSeed(masterSeed).publicKey).toBe(cert.inputs.master_pubkey);
-    const body = { ...cert.inputs };
+  const chainOf = (n: number) => verifyControlChain(vector("control_genesis").inputs.identity_id, vectorChain().slice(0, n));
+  const cert = () => {
+    const c = vector("subkey_cert");
+    const body = { ...c.inputs };
     delete body.signer_seed;
-    return { ...body, signature: cert.signature };
+    return { ...body, signature: c.signature } as SubkeyCert;
+  };
+  const deviceRecord = () => {
+    const d = vector("device_dh_key");
+    return {
+      identity_id: d.inputs.identity_id,
+      device_id: d.inputs.device_id,
+      signer_pubkey: d.inputs.signer_pubkey,
+      dh_pubkey_hex: d.inputs.dh_pubkey,
+      label: d.inputs.label,
+      issued_at: d.inputs.issued_at,
+      signer_cert: cert(),
+      signature: d.signature,
+    };
   };
 
-  it("device_dh_key: signing bytes, signature, and the record verifies through its cert", () => {
+  it("device_dh_key: signing bytes, signature, and the record verifies through its cert and the chain", async () => {
     const v = vector("device_dh_key");
     const i = v.inputs;
-    const bytes = deviceKeyRecordSigningBytes(i.master_pubkey, i.device_id, i.signer_pubkey, i.dh_pubkey, i.label, i.issued_at);
+    const bytes = deviceKeyRecordSigningBytes(i.identity_id, i.device_id, i.signer_pubkey, i.dh_pubkey, i.label, i.issued_at);
     expect(bytesToHex(bytes)).toBe(v.signing_bytes);
     expect(sign(i.signer_seed, bytes)).toBe(v.signature);
-    const cert = certFor(i.signer_seed, vector("subkey_cert").inputs.signer_seed);
     const record = buildDeviceKeyRecord({
       signer: identityFromSeed(i.signer_seed),
-      cert,
+      cert: cert(),
       deviceId: i.device_id,
       dhPubkeyHex: i.dh_pubkey,
       label: i.label,
       issuedAt: i.issued_at,
     });
     expect(record.signature).toBe(v.signature);
-    expect(verifyDeviceKeyRecord(record)).toBe(true);
-    expect(verifyDeviceKeyRecord({ ...record, label: "phone" })).toBe(false);
-    expect(verifyDeviceKeyRecord({ ...record, signer_cert: { ...cert, signature: v.signature } })).toBe(false);
+    const era1 = await chainOf(2);
+    expect(verifyDeviceKeyRecord(record, era1)).toBe(true);
+    expect(verifyDeviceKeyRecord({ ...record, label: "phone" }, era1)).toBe(false);
+    expect(verifyDeviceKeyRecord({ ...record, signer_cert: { ...cert(), signature: v.signature } }, era1)).toBe(false);
+    // A recovery leaves every old record without a valid cert.
+    expect(verifyDeviceKeyRecord(record, await chainOf(3))).toBe(false);
     expect(deviceDhPublic(vector("dr_session_v3").inputs.alice_device_scalar)).toBe(i.dh_pubkey);
   });
 
-  it.each(["device_retire", "device_idle"])("%s: signing bytes, the master's and the device's signature", (name) => {
-    const v = vector(name);
+  it("device_retire: signing bytes, the head controller's and the device's own signature", async () => {
+    const v = vector("device_retire");
     const i = v.inputs;
-    const bytes =
-      name === "device_retire"
-        ? deviceRetirementSigningBytes(i.master_pubkey, i.device_id, i.retired_at)
-        : deviceIdlePolicySigningBytes(i.master_pubkey, i.device_id, i.max_idle_days, i.sequence, i.issued_at);
+    const bytes = deviceRetirementSigningBytes(i.identity_id, i.control_seq, i.device_id, i.retired_at);
     expect(bytesToHex(bytes)).toBe(v.signing_bytes);
     expect(sign(i.signer_seed, bytes)).toBe(v.signature);
     expect(sign(i.device_signer_seed, bytes)).toBe(v.signature_by_device);
-    const d = vector("device_dh_key");
-    const record = {
-      master_pubkey: d.inputs.master_pubkey,
-      device_id: d.inputs.device_id,
-      signer_pubkey: d.inputs.signer_pubkey,
-      dh_pubkey_hex: d.inputs.dh_pubkey,
-      label: d.inputs.label,
-      issued_at: d.inputs.issued_at,
-      signer_cert: certFor(d.inputs.signer_seed, vector("subkey_cert").inputs.signer_seed),
-      signature: d.signature,
-    };
-    const master = identityFromSeed(i.signer_seed);
-    const device = identityFromSeed(i.device_signer_seed);
-    if (name === "device_retire") {
-      const byMaster = buildDeviceRetirement(master, i.master_pubkey, i.device_id, i.retired_at);
-      const byDevice = buildDeviceRetirement(device, i.master_pubkey, i.device_id, i.retired_at);
-      expect(byMaster.signature).toBe(v.signature);
-      expect(verifyDeviceRetirement(byMaster)).toBe(true);
-      expect(verifyDeviceRetirement(byDevice, record)).toBe(true);
-      expect(verifyDeviceRetirement(byDevice)).toBe(false);
-    } else {
-      const byMaster = buildDeviceIdlePolicy(master, i.master_pubkey, i.device_id, i.max_idle_days, i.sequence, i.issued_at);
-      const byDevice = buildDeviceIdlePolicy(device, i.master_pubkey, i.device_id, i.max_idle_days, i.sequence, i.issued_at);
-      expect(byDevice.signature).toBe(v.signature_by_device);
-      expect(verifyDeviceIdlePolicy(byMaster)).toBe(true);
-      expect(verifyDeviceIdlePolicy(byDevice, record)).toBe(true);
-      expect(verifyDeviceIdlePolicy({ ...byDevice, max_idle_days: 7 }, record)).toBe(false);
-    }
+    const byController = buildDeviceRetirement(identityFromSeed(i.signer_seed), i.identity_id, i.control_seq, i.device_id, i.retired_at);
+    const byDevice = buildDeviceRetirement(identityFromSeed(i.device_signer_seed), i.identity_id, i.control_seq, i.device_id, i.retired_at);
+    const era1 = await chainOf(2);
+    expect(byController.signature).toBe(v.signature);
+    expect(verifyDeviceRetirement(byController, era1)).toBe(true);
+    expect(verifyDeviceRetirement(byDevice, era1, deviceRecord())).toBe(true);
+    expect(verifyDeviceRetirement(byDevice, era1)).toBe(false);
+    expect(verifyDeviceRetirement(byController, await chainOf(3))).toBe(false);
+  });
+
+  it("device_idle: signing bytes and the controller's signature, live while carried", async () => {
+    const v = vector("device_idle");
+    const i = v.inputs;
+    const bytes = deviceIdlePolicySigningBytes(i.identity_id, i.control_seq, i.device_id, i.max_idle_days, i.sequence, i.issued_at);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    const policy = buildDeviceIdlePolicy(identityFromSeed(i.signer_seed), i.identity_id, i.control_seq, i.device_id, i.max_idle_days, i.sequence, i.issued_at);
+    expect(policy.signature).toBe(v.signature);
+    expect(verifyDeviceIdlePolicy(policy, await chainOf(1))).toBe(true);
+    // The transfer carries it; the recovery does not.
+    expect(verifyDeviceIdlePolicy(policy, await chainOf(2))).toBe(true);
+    expect(verifyDeviceIdlePolicy(policy, await chainOf(3))).toBe(false);
+    expect(verifyDeviceIdlePolicy({ ...policy, max_idle_days: 7 }, await chainOf(1))).toBe(false);
   });
 
   it("dm_envelope_v3: body, slots, signing bytes (slots sorted) and signature", () => {

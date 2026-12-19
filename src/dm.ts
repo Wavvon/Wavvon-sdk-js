@@ -7,7 +7,7 @@
 
 import { bytesToHex, hexToBytes } from "./bytes.js";
 import type { WavvonClient } from "./client.js";
-import { Devices, type DeviceEvent, type DeviceList, type KeyStore } from "./deviceKeys.js";
+import { Devices, type DeviceEvent, type DeviceList, type KeyStore, type WireList } from "./deviceKeys.js";
 import {
   decodeDmPlaintext,
   dmV3BodyOpen,
@@ -30,7 +30,8 @@ import {
   type DmSlot,
   type DrSession,
 } from "./dmCrypto.js";
-import { DmError, HubError, MasterChangedError, RecipientHasNoDevicesError, type WavvonError } from "./errors.js";
+import { DmError, HubError, RecipientHasNoDevicesError, type WavvonError } from "./errors.js";
+import { ControlRollbackError, IdentityConflictError, type ControlChain } from "./control.js";
 import type { HistoryMessage } from "./history.js";
 import { paginate } from "./pager.js";
 
@@ -134,7 +135,7 @@ function bounded<T>(set: Set<T>, v: T, cap: number): void {
 
 /** Errors that belong to one message, not to the call that read it. */
 function perMessage(e: unknown): e is WavvonError {
-  return e instanceof DmError || e instanceof RecipientHasNoDevicesError || e instanceof MasterChangedError;
+  return e instanceof DmError || e instanceof RecipientHasNoDevicesError || e instanceof IdentityConflictError || e instanceof ControlRollbackError;
 }
 
 const sessionKey = (conv: string, mine: string, theirs: string) => `dr3/${conv}/${mine}/${theirs}`;
@@ -216,18 +217,17 @@ export class Dms {
   /**
    * A direct conversation with `member`; the hub adds the caller, and returns
    * the existing one rather than a duplicate. `via` is for a person on another
-   * hub: where to reach them and, when known, their master key (pinned).
+   * hub: where to reach them. `member` is their identity id.
    */
-  async createConversation(member: string, via?: { hubUrl: string; masterPubkey?: string }): Promise<Conversation> {
+  async createConversation(member: string, via?: { hubUrl: string }): Promise<Conversation> {
     const res = await this.client.rest.POST("/conversations", {
       body: {
         members: [member],
         ...(via && { member_hubs: { [member]: via.hubUrl } }),
-        ...(via?.masterPubkey && { member_masters: { [member]: via.masterPubkey } }),
       },
     });
     if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
-    if (via) await this.devices.rememberPeer(member, via.hubUrl, via.masterPubkey);
+    if (via) await this.devices.rememberPeer(member, via.hubUrl);
     return res.data as Conversation;
   }
 
@@ -243,11 +243,12 @@ export class Dms {
   }
 
   /**
-   * Whether the conversation is blocked because the peer's master changed
-   * (the whole-conversation warning); null when it is not. A failed lookup is
-   * not a change: sending checks again and refuses then.
+   * Whether the conversation is blocked by an identity conflict (two
+   * transfers of the peer's identity: the whole-conversation warning); null
+   * when it is not. A failed lookup is not a conflict: sending checks again
+   * and refuses then.
    */
-  async peerMasterChanged(c: Conversation): Promise<MasterChangedError | null> {
+  async peerIdentityConflict(c: Conversation): Promise<IdentityConflictError | null> {
     const me = await this.me();
     const peer = c.members.find((m) => m !== me);
     if (!peer) return null;
@@ -255,18 +256,18 @@ export class Dms {
       await this.devices.list(peer);
       return null;
     } catch (e) {
-      return e instanceof MasterChangedError ? e : null;
+      return e instanceof IdentityConflictError ? e : null;
     }
   }
 
-  /** The user checked with `pubkey` and accepts the master its devices now name. */
-  acceptMaster(pubkey: string): Promise<void> {
-    return this.devices.acceptMaster(pubkey);
+  /** The user checked with the peer out of band and accepts the identity chain served now. */
+  acceptIdentityHead(identityId: string): Promise<void> {
+    return this.devices.acceptIdentityHead(identityId);
   }
 
   /** The user checked and accepts the new key of one known device. */
-  acceptDeviceKey(master: string, deviceId: string): Promise<void> {
-    return this.devices.acceptDeviceKey(master, deviceId);
+  acceptDeviceKey(identityId: string, deviceId: string): Promise<void> {
+    return this.devices.acceptDeviceKey(identityId, deviceId);
   }
 
   // ---- send ----
@@ -281,7 +282,7 @@ export class Dms {
    * devices (a known device id whose key changed) as left out so the hub
    * accepts the send without a slot for them. A `devices_changed`
    * answer refreshes the lists and seals again. Throws
-   * `RecipientHasNoDevicesError`, `MasterChangedError` or a hub error rather
+   * `RecipientHasNoDevicesError`, `IdentityConflictError` or a hub error rather
    * than ever sending in the clear.
    */
   async send(conv: string, message: DmPlaintext): Promise<Sent> {
@@ -293,11 +294,11 @@ export class Dms {
     const peer = await this.peerOf(c, me);
     await this.dropLegacy(conv);
     const id = this.client.identity;
-    const cert = await this.devices.ownCert();
+    const cert = this.devices.ownCert();
     let messageId = crypto.randomUUID();
     let fresh = false;
     for (let attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
-      const mine = await this.devices.list(this.devices.ownMaster, { fresh });
+      const mine = await this.devices.list(this.devices.ownIdentity, { fresh });
       const theirs = await this.devices.list(peer, { fresh });
       const { envelope, leftOut } = await this.locked(() => this.seal(c.id, me, messageId, message, mine, theirs, peer));
       envelope.signer_cert = cert;
@@ -316,7 +317,7 @@ export class Dms {
           messageId = crypto.randomUUID();
           continue;
         }
-        let parsed: { error?: string; masters?: Record<string, never> } = {};
+        let parsed: { error?: string; masters?: Record<string, WireList> } = {};
         try {
           parsed = (typeof res.error === "string" ? JSON.parse(res.error) : res.error) as typeof parsed;
         } catch {
@@ -585,7 +586,9 @@ export class Dms {
     const env = row.encrypted_envelope as DmEnvelopeV3 | null | undefined;
     if (!env) throw new DmError("malformed", "the hub sent an encrypted message without its envelope");
     if (env.v !== 3) throw new DmError("malformed", "not an envelope v3");
-    if (env.message_id !== row.id || !verifyDmEnvelopeV3(conv, env, row.sender)) throw new DmError("not_signed_by_sender");
+    if (env.message_id !== row.id) throw new DmError("not_signed_by_sender");
+    const senderChain = env.signer_cert ? await this.senderChain(row.sender, me) : undefined;
+    if (!verifyDmEnvelopeV3(conv, env, row.sender, senderChain)) throw new DmError("not_signed_by_sender");
     const own = await this.devices.ownKey();
     if (row.sender === me && env.sender_device_id === own.deviceId) {
       throw new DmError("not_for_this_device", "sent from this device, and its copy is gone");
@@ -604,23 +607,36 @@ export class Dms {
     return decodeDmPlaintext(dmV3BodyOpen(k, nonce, conv, env.message_id, ct));
   }
 
+  /** The sender's chain as pinned (refreshed through its device list), to check an envelope's cert against. */
+  private async senderChain(sender: string, me: string): Promise<ControlChain> {
+    const id = sender === me ? this.devices.ownIdentity : sender;
+    try {
+      return (await this.devices.list(id)).chain;
+    } catch (e) {
+      if (e instanceof IdentityConflictError) throw new DmError("identity_conflict", e.message);
+      if (!(e instanceof RecipientHasNoDevicesError) && !(e instanceof ControlRollbackError)) throw e;
+    }
+    const pinned = await this.devices.pinnedChain(id);
+    if (!pinned) throw new DmError("unknown_device");
+    return pinned;
+  }
+
   /**
-   * The sending device's DM key: it must be a device of the master pinned for
-   * the sender, signed for by the key that signed the envelope, and not one
-   * whose key changed. A device that has left the list since is read from its pin.
+   * The sending device's DM key: it must be a device of the sender's identity,
+   * signed for by the key that signed the envelope, and not one whose key
+   * changed. A device that has left the list since is read from its pin.
    */
   private async senderDevice(sender: string, me: string, env: DmEnvelopeV3): Promise<{ dh: string }> {
+    const identityId = sender === me ? this.devices.ownIdentity : sender;
     let list: DeviceList | undefined;
     try {
-      list = await this.devices.list(sender === me ? this.devices.ownMaster : sender);
+      list = await this.devices.list(identityId);
     } catch (e) {
-      if (e instanceof MasterChangedError) throw new DmError("master_changed", e.message);
+      if (e instanceof IdentityConflictError) throw new DmError("identity_conflict", e.message);
       if (!(e instanceof RecipientHasNoDevicesError)) throw e;
     }
-    const master = list?.master ?? (sender === me ? this.devices.ownMaster : await this.store.get(`master/${sender}`));
-    if (!master) throw new DmError("unknown_device");
     const signer = env.signer_cert?.subkey_pubkey ?? sender;
-    if (env.signer_cert && env.signer_cert.master_pubkey !== master) throw new DmError("master_changed", "the envelope is certified by another master");
+    if (env.signer_cert && env.signer_cert.identity_id !== identityId) throw new DmError("not_signed_by_sender", "the envelope is certified for another identity");
     const live = list?.devices.find((d) => d.record.device_id === env.sender_device_id);
     if (live) {
       if (live.blocked) throw new DmError("device_blocked", "the sending device's key changed");
@@ -628,7 +644,7 @@ export class Dms {
       return { dh: live.record.dh_pubkey_hex };
     }
     const gone = list?.detached.find((d) => d.record.device_id === env.sender_device_id)?.record;
-    const pin = await this.devices.pinnedDevice(master, env.sender_device_id);
+    const pin = await this.devices.pinnedDevice(identityId, env.sender_device_id);
     if (gone && (!pin || pin.dh === gone.dh_pubkey_hex) && gone.signer_pubkey === signer) return { dh: gone.dh_pubkey_hex };
     if (pin && !pin.blocked && (pin.signer === undefined || pin.signer === signer)) return { dh: pin.dh };
     throw new DmError("unknown_device");

@@ -10,7 +10,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import type { SubkeyCert } from "./auth.js";
-import { subkeyCertSigningBytes } from "./auth.js";
+import type { ControlChain } from "./control.js";
 import { bytesToHex, concatBytes, hexToBytes, u32le, u64le, utf8, writeStr } from "./bytes.js";
 import { DmError } from "./errors.js";
 import type { components } from "./generated/schema.js";
@@ -351,10 +351,10 @@ export function drReceive<T>(
 
 // ---- verification ----
 
-/** Whether a SubkeyCert's master signature verifies. */
-export function verifySubkeyCert(cert: SubkeyCert): boolean {
+/** Whether a SubkeyCert is signed by its era's controller and live at the head of `chain`. */
+export function verifySubkeyCert(cert: SubkeyCert, chain: ControlChain): boolean {
   try {
-    return ed25519.verify(hexToBytes(cert.signature), subkeyCertSigningBytes(cert), hexToBytes(cert.master_pubkey));
+    return cert.identity_id === chain.identityId && chain.verifyCert(cert);
   } catch {
     return false;
   }
@@ -362,16 +362,16 @@ export function verifySubkeyCert(cert: SubkeyCert): boolean {
 
 /**
  * Whether the envelope is well-formed for `convId` and `sender` and signed:
- * by the cert's subkey, the cert by its master, or by `sender` itself when no
- * cert rides along. Which master a sender may present (the pin) and which
- * device signed (the device list) are the caller's checks.
+ * by the cert's subkey, the cert live under `chain` (the sender's chain, as
+ * pinned), or by `sender` itself when no cert rides along. Which device
+ * signed (the device list) is the caller's check.
  */
-export function verifyDmEnvelopeV3(convId: string, env: DmEnvelopeV3, sender: string): boolean {
+export function verifyDmEnvelopeV3(convId: string, env: DmEnvelopeV3, sender: string, chain?: ControlChain): boolean {
   try {
     if (env.v !== 3 || env.sender_pubkey !== sender || env.conv_id !== convId || !Array.isArray(env.slots)) return false;
     let signer = sender;
     if (env.signer_cert) {
-      if (!verifySubkeyCert(env.signer_cert)) return false;
+      if (!chain || env.signer_cert.identity_id !== sender || !verifySubkeyCert(env.signer_cert, chain)) return false;
       signer = env.signer_cert.subkey_pubkey;
     }
     const signed = dmV3SigningBytes(env.conv_id, env.message_id, env.sender_device_id, env.body_nonce_hex, env.body_ct_hex, env.slots);

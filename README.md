@@ -91,13 +91,13 @@ Besides programs, the SDK carries what a user-facing client needs from the login
 ```js
 const client = new WavvonClient({
   hubUrl,
-  identity: deviceIdentity({ seed, subkeyCert }),           // a paired device; or seed: for an ordinary identity
+  identity: keys,                                          // IdentityKeys: presents its cert and the control chain
   keyStore,                                                // persisted: this install's device DM key, pins and sessions
   hubPublicKey,                                            // follow an endorsed key rotation, refuse a stranger
   session: stored,                                         // adopt a stored token: no login until it dies
   capabilities: storedCaps,                                // /info capabilities already read: no /info until hub_updated
   onSession: (s) => persist(s),                            // every token the client obtains itself
-  certifications: (ctx) => gatherFor(ctx.masterPubkey),    // called once per login
+  certifications: (ctx) => gatherFor(ctx.identityId),      // called once per login
   securityNonce, securityLevel,                            // from solveSecurityLevel(pubkey, level)
 });
 client.session; // { token, scope, canonicalPubkey }
@@ -105,6 +105,48 @@ client.session; // { token, scope, canonicalPubkey }
 
 `/auth/*` goes to `/info.farm_url` when it shares the hub origin (a paired device always logs in at the hub).
 The verify request also takes `challengeToken` and `allianceVoiceGrant`.
+
+## Identity: master, linked devices, recovery
+
+An identity's id is the public half of a one-time genesis key. Which key acts
+for it is the **control chain**: signed, hash-linked records the SDK checks on
+every read (`ControlChain`, `readControlChain`). One device holds the
+controller key and is the **master**; every other device is **linked** and
+signs only as itself. The design is
+[identity-control.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/identity-control.md).
+
+```ts
+const keys = await IdentityKeys.create({ deviceLabel: "laptop" }); // this device is the master
+save(keys.toJSON());                                              // the key file: persist it, never send it
+const client = new WavvonClient({ hubUrl, identity: keys });
+await client.login();                                             // presents the cert and the chain
+
+await publishHomeHubs(keys, ["https://home.example"]);            // nothing is chosen for the user
+const host = await createPairingOffer(keys, ["https://home.example"]); // link a device (master only)
+```
+
+Nothing is automatic: the SDK never designates a home hub, never publishes a
+policy and never transfers on its own. The program calls the action.
+
+| What | Who | Call |
+| --- | --- | --- |
+| Name the home hubs | master | `publishHomeHubs(keys, hubs)` |
+| Link a device | master + new device | `createPairingOffer`, `awaitPairingClaim`, `approvePairing` / `claimPairing`, `awaitPairingComplete` |
+| Unlink a device | master | `client.devices().unlink(subkey)` or `revokeDevice(keys, subkey, hubs)` |
+| Remove this device | any device | `client.devices().retire()` |
+| Idle limit of a linked device | master | `client.devices().setIdleDays(deviceId, days)` |
+| Move the master role | linked device, then master | `offerToBecomeMaster`, `controllerCandidates`, `transferControl` |
+| Follow the chain | any device | `refreshControl(keys, hubs)` (or `keys.adoptChain`) |
+| Guardians | master | `RecoveryPhrase`, `enrolRecoveryTotp`, `startPasskeyRegistration`, `friendGuardian` + `putRecoveryFriends`, `adminFactor`, then `publishRecoveryPolicy` (`recoveryPolicyWarnings` first) |
+| Recover a lost identity | new device | `startRecovery`, `RecoveryAttempt.provePhrase/proveTotp/passkeyPages`, `complete` |
+| Stop a recovery | master | `cancelRecovery(keys, requestHash, hubs)` on `identity_recovery_requested` |
+| Be a guardian | a friend, a hub admin | `acceptGuardianRole`, `approveAsFriend`; `listAdminRecoveryRequests`, `decideAdminRecovery` |
+
+A program is a one-device master with no recovery:
+`IdentityKeys.createProgram()`, then name its home hub explicitly. Peers are
+pinned by identity id, chain sequence and head hash: a hub serving an older
+chain is refused (`ControlRollbackError`), two transfers from one head block
+the conversation (`IdentityConflictError`), a recovery is shown as a notice.
 
 ## Listing a program in the directory
 
@@ -196,7 +238,6 @@ Options of `joinVoice(channelId, opts)`:
   a socket of its own, and `leave()` leaves it open.
 - `transport`: `"auto"` (default: `RTCPeerConnection` when the global exists,
   werift otherwise), `"browser"`, `"werift"`, or any `VoiceTransport`.
-- `publishAs`: the signer for the DH key record (a paired device seated under its master).
 
 Room operations on `Voice`: `startWhisper(targets)`, `stopWhisper()`,
 `setWhisperOptout(on)`, `setSelfState(muted, deafened)`, `raiseHand()`,
@@ -227,8 +268,8 @@ program is a new device on every start):
 ```ts
 const client = new WavvonClient({ hubUrl, identity, keyStore: myStore });
 await client.devices().start(client.connect()); // publish on every home hub, report use daily, follow dm_devices_changed
-client.devices().onEvent((e) => {});            // device_added, device_key_changed, master_changed, device_detached, ...
-await client.devices().setIdleDays(30);         // 7, 30, 90 (default), 180, 365, or 0 for never
+client.devices().onEvent((e) => {});            // device_added, device_key_changed, identity_changed, identity_conflict, device_detached, ...
+await client.devices().setIdleDays(deviceId, 30); // master only, per linked device: 7, 30, 90 (default), 180, 365, or 0 for never
 
 const dms = client.dms();
 const conv = await dms.createConversation(peerPubkey);
@@ -237,7 +278,7 @@ for (const m of await dms.messages(conv.id)) console.log(m.content?.content ?? m
 ```
 
 A device whose key changed is left out until `acceptDeviceKey`; a peer whose
-devices name another master blocks the conversation until `acceptMaster`.
+chain forked into two transfers blocks the conversation until `acceptIdentityHead`.
 `send` never falls back to plaintext. Pairing can hand the new device the
 history (`approvePairing({ history: await dms.exportHistory() })`, then
 `dms.importHistory(paired.history)`). The design is

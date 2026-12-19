@@ -16,7 +16,8 @@ import { bytesToHex, concatBytes, hexToBytes, utf8 } from "./bytes.js";
 import type { WavvonClient } from "./client.js";
 import type { Devices } from "./deviceKeys.js";
 import type { DeviceKeyRecord } from "./deviceWire.js";
-import { MasterChangedError, VoiceError } from "./errors.js";
+import { RecipientHasNoDevicesError, VoiceError } from "./errors.js";
+import { ControlChainError, IdentityConflictError, type ControlRecord } from "./control.js";
 import type { ClientMessage, EventStream, WsEvent } from "./events.js";
 import { VoiceSealer, type SenderKey } from "./voiceSealer.js";
 import type { Link, VoiceTransport, VoiceTransportOption } from "./voiceTransport.js";
@@ -227,6 +228,11 @@ function recordOf(v: unknown): DeviceKeyRecord | undefined {
   return rec && typeof rec === "object" ? (rec as DeviceKeyRecord) : undefined;
 }
 
+function chainOf(v: unknown): ControlRecord[] | undefined {
+  const chain = ((v ?? {}) as Raw).device_chain;
+  return Array.isArray(chain) ? (chain as ControlRecord[]) : undefined;
+}
+
 function zone(v: unknown): Zone | undefined {
   const r = (v ?? {}) as Raw;
   if (typeof r.zone_id !== "string") return undefined;
@@ -313,6 +319,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   private readonly out = new Queue<VoiceEvent>();
   /** The record each participant joined with, by pubkey; roster updates do not carry it. */
   private readonly records = new Map<string, DeviceKeyRecord>();
+  private readonly chains = new Map<string, ControlRecord[]>();
   /** Checked records, by `pubkey/device_id`: the shared secret, or why the peer is skipped. */
   private readonly checked = new Map<string, Uint8Array | string>();
   /** Requests and bundles that came before the record they need. */
@@ -667,7 +674,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
    */
   private async establish(channelId: string, again = false): Promise<boolean> {
     this.secret ??= await this.devices.ownSecret();
-    this.stream.send({ type: "voice_join", channel_id: channelId, device_record: this.record });
+    this.stream.send({ type: "voice_join", channel_id: channelId, device_record: this.record, device_chain: [...(this.client.identity.controlChain ?? [])] });
     let joined: Raw;
     for (;;) {
       const ev = await this.inbox.next(STEP_TIMEOUT_MS);
@@ -732,12 +739,17 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this._maySpeak = joined.may_speak !== false;
     this.rosterMap = new Map(participants.map((p) => [p.senderId, p]));
     this.records.clear();
+    this.chains.clear();
     this.checked.clear();
     this.waiting.clear();
     if (Array.isArray(joined.participants)) {
       for (const raw of joined.participants as Raw[]) {
         const rec = recordOf(raw);
-        if (rec && typeof raw.public_key === "string") this.records.set(raw.public_key, rec);
+        if (rec && typeof raw.public_key === "string") {
+          this.records.set(raw.public_key, rec);
+          const chain = chainOf(raw);
+          if (chain) this.chains.set(raw.public_key, chain);
+        }
       }
     }
     this.remote.clear();
@@ -754,8 +766,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
 
   /**
    * The X25519 secret shared with the device `pubkey` joined with, after its
-   * record is verified against the master pinned for `pubkey` and the key
-   * pinned for that device. A string says why the peer is skipped.
+   * record is verified against the identity's control chain (presented with
+   * it, or the one pinned) and the key pinned for that device. A string says why the peer is skipped.
    */
   private async sharedWith(pubkey: string, deviceId?: string): Promise<Uint8Array | string | undefined> {
     const rec = this.records.get(pubkey);
@@ -765,10 +777,11 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     let out = this.checked.get(tag);
     if (out === undefined) {
       try {
-        const state = await this.devices.checkPresented(pubkey, rec);
+        if (rec.identity_id !== pubkey) throw new TypeError("the record is for another identity");
+        const state = await this.devices.checkPresented(rec, this.chains.get(pubkey));
         out = state === "ok" ? x25519.getSharedSecret(this.secret!, hexToBytes(rec.dh_pubkey_hex)) : "the device's key changed since it was pinned";
       } catch (e) {
-        if (e instanceof MasterChangedError) out = e.message;
+        if (e instanceof IdentityConflictError || e instanceof ControlChainError || e instanceof RecipientHasNoDevicesError) out = (e as Error).message;
         else if (e instanceof TypeError) out = "the device record does not verify";
         else throw e;
       }
@@ -876,6 +889,8 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         const rec = recordOf(raw.participant);
         if (p && rec) {
           this.records.set(p.publicKey, rec);
+          const chain = chainOf(raw.participant);
+          if (chain) this.chains.set(p.publicKey, chain);
           for (const r of this.waiting.get(p.publicKey) ?? []) {
             if (r.type === "voice_key_request") void this.offerTo([p.publicKey]);
             else void this.unwrap(r);
@@ -897,6 +912,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
         }
         for (const r of [...this.remote.keys()]) if (r.startsWith(`${left}/`)) this.remote.delete(r);
         this.records.delete(left);
+        this.chains.delete(left);
         this.waiting.delete(left);
         // Whoever left kept the key: a new one for the rest.
         this.newKey();

@@ -5,6 +5,7 @@ import { bytesToHex, concatBytes, hexToBytes, u64le, utf8, writeStr } from "./by
 import { signHex, verifySig, type ControlChain, type Signer } from "./control.js";
 import { HubError, HubUnavailableError } from "./errors.js";
 import { fromEveryHub, hubCall, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { toEveryHub } from "./devices.js";
 import type { IdentityKeys } from "./identityKeys.js";
 
 /** One saved sticker (stickers.md section 2): a reference, never bytes. */
@@ -187,8 +188,7 @@ export class PrefsBlobSync {
     const keys = this.opts.keys;
     const blob = buildPrefsBlob(keys.deviceSigner, keys.subkeyCert, version, encryptPrefsBlob(contents, this.key));
     // unreachable, or another device won the race: pull() below sorts out which
-    const puts = await Promise.allSettled(this.opts.targets.map((hub) => putPrefsBlob(hub, blob, this.opts)));
-    const accepted = puts.some((p) => p.status === "fulfilled");
+    const accepted = (await toEveryHub(this.opts.targets, (hub) => putPrefsBlob(hub, blob, this.opts))).accepted.length > 0;
     if (accepted) {
       this.version = version;
       this.base = contents;

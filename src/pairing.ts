@@ -95,16 +95,11 @@ async function pollStatusAny(
   const deadline = Date.now() + (opts.timeoutMs ?? 320_000);
   for (;;) {
     if (opts.signal?.aborted) throw new PairingError("aborted");
-    const polls = await Promise.all(
-      hubs.map((hubUrl) =>
-        getPairingStatus(hubUrl, token, opts).then(
-          (status) => ({ hubUrl, status, refused: false }),
-          (e: unknown) => ({ hubUrl, status: undefined, refused: !(e instanceof HubUnavailableError) }),
-        ),
-      ),
-    );
-    for (const { hubUrl, status, refused } of polls) {
-      if (refused) continue;
+    const polls = await fromEveryHub(hubs, (hubUrl) => getPairingStatus(hubUrl, token, opts));
+    for (const poll of polls) {
+      if (!poll.ok && !(poll.error instanceof HubUnavailableError)) continue;
+      const hubUrl = poll.hubUrl;
+      const status = poll.ok ? poll.value : undefined;
       if (status?.state === "expired") throw new PairingError("expired");
       if (status && done(status)) return { hubUrl, status };
     }

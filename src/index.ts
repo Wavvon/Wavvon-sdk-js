@@ -195,7 +195,7 @@ export {
   type RevocationEntry,
 } from "./identityWire.js";
 export type { HubAnswer, HubCallOptions, HubTarget } from "./hubHttp.js";
-export { fromEveryHub, SLOW_HUB_GRACE_MS } from "./hubHttp.js";
+export { fromEveryHub, SLOW_HUB_GRACE_MS, SLOW_HUB_WRITE_GRACE_MS } from "./hubHttp.js";
 export { hubInfo, publicClient } from "./publicClient.js";
 export { hubLandingImageUrl, stickerUrl, uploadUrl } from "./media.js";
 export {

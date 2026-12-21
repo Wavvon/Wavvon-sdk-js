@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HubUnavailableError } from "../src/errors.js";
-import { fromEveryHub, SLOW_HUB_GRACE_MS } from "../src/hubHttp.js";
+import { fromEveryHub, SLOW_HUB_GRACE_MS, SLOW_HUB_WRITE_GRACE_MS } from "../src/hubHttp.js";
 import { toEveryHub } from "../src/devices.js";
 
 const hubs = ["https://a", "https://down", "https://c"];
@@ -41,5 +41,20 @@ describe("every hub at once", () => {
     const out = await write;
     expect(out.accepted).toEqual(["https://a", "https://c"]);
     expect(out.failed.map((f) => f.hubUrl)).toEqual(["https://down"]);
+  });
+
+  it("a hub that never takes a write holds it only for the write grace", async () => {
+    let done = false;
+    const write = toEveryHub(hubs, (hub) => (hub === "https://down" ? new Promise(() => {}) : Promise.resolve())).then((r) => {
+      done = true;
+      return r;
+    });
+    await vi.advanceTimersByTimeAsync(SLOW_HUB_WRITE_GRACE_MS - 1);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const out = await write;
+    expect(out.accepted).toEqual(["https://a", "https://c"]);
+    expect(out.failed[0]?.hubUrl).toBe("https://down");
+    expect(out.failed[0]?.error).toBeInstanceOf(HubUnavailableError);
   });
 });

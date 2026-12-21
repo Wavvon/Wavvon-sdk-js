@@ -32,7 +32,7 @@ import { postDeviceRevocation, toEveryHub } from "./devices.js";
 import { DeviceDetachedError, HubError, RecipientHasNoDevicesError, WavvonError } from "./errors.js";
 import type { EventStream } from "./events.js";
 import { getHomeHubDesignation, type HomeHubList } from "./homeHub.js";
-import { fromEveryHub, hubCall, type HubCallOptions } from "./hubHttp.js";
+import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions } from "./hubHttp.js";
 import { NoHomeHubError } from "./identityControl.js";
 import { IdentityKeys } from "./identityKeys.js";
 import type { RevocationEntry } from "./identityWire.js";
@@ -379,17 +379,10 @@ export class Devices {
     if (!chain.verifyCert(this.ownCert())) await this.detached(undefined);
     const hubs = await this.homeHubs();
     const record = await this.ownRecord();
-    const failed = await Promise.all(
-      this.withOwnHub(hubs).map((hub) =>
-        hubCall(hub, `/identity/${record.identity_id}/device-keys`, { method: "PUT", body: { record } }, this.http()).then(
-          () => null,
-          (e: unknown) => ({ hub, e }),
-        ),
-      ),
-    );
-    for (const { hub, e } of failed.filter((f) => f !== null)) {
-      if (isConflict(e, "device_detached") || isConflict(e, "device_retired")) await this.detached(record);
-      if (hub === this.client.hubUrl) throw e;
+    const fan = await toEveryHub(this.withOwnHub(hubs), (hub) => hubCall(hub, `/identity/${record.identity_id}/device-keys`, { method: "PUT", body: { record } }, this.http()));
+    for (const { hubUrl, error } of fan.failed) {
+      if (isConflict(error, "device_detached") || isConflict(error, "device_retired")) await this.detached(record);
+      if (hubUrl === hubUrlOf(this.client.hubUrl)) throw error;
     }
     await this.reportSeen(record);
     return record;
@@ -494,16 +487,9 @@ export class Devices {
 
   /** Posts a retirement or idle policy to every home hub; the program's own hub must take it. */
   private async toHomeHubs(path: string, method: "PUT" | "POST", body: unknown): Promise<void> {
-    const failed = await Promise.all(
-      this.withOwnHub(await this.homeHubs()).map((hub) =>
-        hubCall(hub, path, { method, body }, this.http()).then(
-          () => null,
-          (e: unknown) => ({ hub, e }),
-        ),
-      ),
-    );
-    for (const { hub, e } of failed.filter((f) => f !== null)) {
-      if (hub === this.client.hubUrl) throw e;
+    const fan = await toEveryHub(this.withOwnHub(await this.homeHubs()), (hub) => hubCall(hub, path, { method, body }, this.http()));
+    for (const { hubUrl, error } of fan.failed) {
+      if (hubUrl === hubUrlOf(this.client.hubUrl)) throw error;
     }
   }
 

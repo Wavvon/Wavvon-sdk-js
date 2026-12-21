@@ -76,9 +76,11 @@ export async function hubPubkey(hub: HubTarget, opts?: HubCallOptions): Promise<
 
 /** `{url, hub_pubkey}` for each home hub, read from each hub's `/info`. */
 export async function policyHubs(urls: readonly string[], opts?: HubCallOptions): Promise<PolicyHub[]> {
-  const out: PolicyHub[] = [];
-  out.push(...(await Promise.all(urls.map(async (url) => ({ url: trim(url), hub_pubkey: await hubPubkey(url, opts) })))));
-  return out;
+  // Every key is needed, but a hub that is silent fails within the grace.
+  return (await fromEveryHub(urls, (url) => hubPubkey(url, opts))).map((a) => {
+    if (!a.ok) throw a.error;
+    return { url: trim(a.hubUrl), hub_pubkey: a.value };
+  });
 }
 
 export interface RecoveryRequestView {
@@ -244,8 +246,15 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
   const subkey = seedSigner(subkeySeed);
   const label = opts.deviceLabel ?? "";
   const candidates = opts.runningHub ? [policy.home_hubs.find((h) => trim(h.url) === trim(opts.runningHub!)) ?? { url: trim(opts.runningHub), hub_pubkey: "" }] : policy.home_hubs;
+  // The request opens at one hub: try those that answer first, so a home hub
+  // that is down is not the one waited on.
+  const up = await fromEveryHub(
+    candidates.map((h) => h.url),
+    (url) => hubPubkey(url, opts),
+  );
+  const ordered = [...candidates.filter((_, i) => up[i]?.ok), ...candidates.filter((_, i) => !up[i]?.ok)];
   let lastError: unknown;
-  for (const hub of candidates) {
+  for (const hub of ordered) {
     const running = hub.hub_pubkey || (await hubPubkey(hub.url, opts));
     const request = buildRecoveryRequest(controller, {
       identity_id: identityId,

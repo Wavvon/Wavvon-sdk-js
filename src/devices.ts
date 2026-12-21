@@ -1,7 +1,7 @@
 import type { SubkeyCert } from "./auth.js";
 import type { WavvonClient } from "./client.js";
 import { HubError } from "./errors.js";
-import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { everyHub, hubCall, hubUrlOf, SLOW_HUB_WRITE_GRACE_MS, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import type { IdentityKeys } from "./identityKeys.js";
 import type { RevocationEntry } from "./identityWire.js";
 
@@ -42,21 +42,13 @@ export interface FanOut {
 
 /**
  * Runs `write` against every hub at once; never stops at the first failure.
- * It takes as long as the slowest hub, not the sum of them.
+ * Once one hub has taken the write, the others get
+ * `SLOW_HUB_WRITE_GRACE_MS` more; a hub still silent then is in `failed`
+ * with a `HubUnavailableError`, for the program to write again later.
  */
 export async function toEveryHub(hubs: readonly HubTarget[], write: (hub: string) => Promise<unknown>): Promise<FanOut> {
-  const results = await Promise.all(
-    hubs.map(hubUrlOf).map(async (hubUrl) => {
-      try {
-        await write(hubUrl);
-        return { hubUrl, error: undefined, ok: true };
-      } catch (error) {
-        return { hubUrl, error, ok: false };
-      }
-    }),
-  );
   const out: FanOut = { accepted: [], failed: [] };
-  for (const r of results) {
+  for (const r of await everyHub(hubs.map(hubUrlOf), write, SLOW_HUB_WRITE_GRACE_MS)) {
     if (r.ok) out.accepted.push(r.hubUrl);
     else out.failed.push({ hubUrl: r.hubUrl, error: r.error });
   }

@@ -129,6 +129,9 @@ export interface PinnedDevice {
   label: string;
   /** The subkey that signed its record. */
   signer?: string;
+  /** The record itself: a home hub drops it when the device retires, and a
+   *  retirement the device signed is verified against it. */
+  record?: DeviceKeyRecord;
   gone?: true;
   blocked?: string;
 }
@@ -709,9 +712,11 @@ export class Devices {
         if (!detached.has(d.record.device_id)) detached.set(d.record.device_id, { record: d.record, idlePolicy: d.idle_policy, detachedAt: d.detached_at });
       }
     }
+    const pinned = (await this.load<Record<string, PinnedDevice>>(`devs/${identityId}`)) ?? {};
     for (const { list: src } of sources) {
       for (const r of src.retirements ?? []) {
-        if (r?.identity_id === identityId && verifyDeviceRetirement(r, chain, records.get(r.device_id))) retired.add(r.device_id);
+        if (r?.identity_id !== identityId) continue;
+        if (verifyDeviceRetirement(r, chain, records.get(r.device_id) ?? pinned[r.device_id]?.record)) retired.add(r.device_id);
       }
     }
     for (const id of [...retired, ...detached.keys()]) live.delete(id);
@@ -748,7 +753,7 @@ export class Devices {
       const id = d.record.device_id;
       const pin = next[id];
       if (!pin) {
-        next[id] = { dh: d.record.dh_pubkey_hex, label: d.record.label, signer: d.record.signer_pubkey };
+        next[id] = { dh: d.record.dh_pubkey_hex, label: d.record.label, signer: d.record.signer_pubkey, record: d.record };
         if (pins && id !== ownId) this.emit({ type: "device_added", identityId: list.identityId, own, record: d.record });
       } else if (pin.dh !== d.record.dh_pubkey_hex) {
         d.blocked = true;
@@ -758,7 +763,9 @@ export class Devices {
         }
       } else if (pin.gone) {
         // a device that came back under the same key is the same device
-        next[id] = { dh: pin.dh, label: d.record.label, signer: d.record.signer_pubkey };
+        next[id] = { dh: pin.dh, label: d.record.label, signer: d.record.signer_pubkey, record: d.record };
+      } else if (!pin.record || pin.record.issued_at < d.record.issued_at) {
+        next[id] = { ...pin, label: d.record.label, signer: d.record.signer_pubkey, record: d.record };
       }
     }
     const liveIds = new Set(list.devices.map((d) => d.record.device_id));

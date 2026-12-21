@@ -293,8 +293,8 @@ export async function joinVoice(
   // Keys are wrapped to the device that joined; a hub without it cannot host an updated client.
   await client.requireCapability("voice.devicekeys");
   // Without a record nobody wraps a voice key to this program and it cannot
-  // unwrap theirs: it would be deaf and mute.
-  const record = await devices.ensurePublished();
+  // unwrap theirs: it would be deaf and mute. No home hub is needed for it.
+  const record = await devices.voiceRecord();
   // The hub ties the room to the connection: the room's own socket unless the
   // program lends its main one.
   const voice = new Voice(client, opts.stream ?? client.connect(), channelId, devices, record, {

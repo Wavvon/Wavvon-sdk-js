@@ -277,9 +277,11 @@ export interface JoinVoiceOptions {
 }
 
 /**
- * Publishes the device record, joins the channel's voice room with it and
- * opens the audio session. One room per client: the hub allows one per
- * identity. `devices` is the program's device layer (its home hub's).
+ * Joins the channel's voice room with this device's record and opens the
+ * audio session. One room per client: the hub allows one per identity.
+ * `devices` is the program's device layer. No home hub is needed: the record
+ * travels inline in `voice_join` and is checked against the chain sent with
+ * it; it is also published only if the identity has a home hub.
  */
 export async function joinVoice(
   client: WavvonClient,

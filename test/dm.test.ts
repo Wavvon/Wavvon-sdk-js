@@ -570,6 +570,22 @@ describe("Devices", () => {
     expect(hub.revoked).toEqual([]);
   });
 
+  it("a device that retired itself is in list.retired for the master that had seen it, though the hub dropped its record", async () => {
+    const { hub, alice, A } = await setup();
+    const phone = party(hub, await link(A));
+    await phone.client.devices().start();
+    const phoneId = (await phone.client.devices().ownKey()).deviceId;
+    await alice.client.devices().list(A.identityId, { fresh: true });
+    await phone.client.devices().retire();
+    const list = await alice.client.devices().list(A.identityId, { fresh: true });
+    expect(list.devices.map((d) => d.record.device_id)).not.toContain(phoneId);
+    expect(list.retired).toContain(phoneId);
+    // One that never saw the record cannot check the device's own signature.
+    const stranger = party(hub, A);
+    const theirs = await stranger.client.devices().list(A.identityId, { fresh: true });
+    expect(theirs.retired).not.toContain(phoneId);
+  });
+
   it("the master unlinks a device: its DM key is retired and its subkey revoked; a linked device may only remove itself", async () => {
     const { hub, alice, A } = await setup();
     const phone = party(hub, await link(A));

@@ -927,7 +927,12 @@ export class Voice implements AsyncIterable<VoiceEvent> {
       }
       case "voice_roster_update": {
         const list = Array.isArray(raw.participants) ? raw.participants.map(participant) : [];
-        this.rosterMap = new Map(list.filter((p): p is Participant => !!p).map((p) => [p.senderId, p]));
+        // A roster update does not carry the vouching hub: it stays as the join told it.
+        const before = this.rosterMap;
+        this.rosterMap = new Map(list.filter((p): p is Participant => !!p).map((p) => {
+          const visitingFrom = p.visitingFrom ?? before.get(p.senderId)?.visitingFrom;
+          return [p.senderId, visitingFrom ? { ...p, visitingFrom } : p];
+        }));
         this.emit({ type: "roster", participants: this.roster() });
         break;
       }

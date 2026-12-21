@@ -124,4 +124,18 @@ describe("voice keys on device keys", () => {
     for (let i = 0; i < 20 && !remote.size; i++) await tick();
     expect([...remote.keys()]).toEqual(["peer/5"]);
   });
+
+  it("tells an alliance visitor by the hub that vouched for them", async () => {
+    const { voice } = await joined("ok", { public_key: "peer", sender_id: 2, device_record: peerRecord, device_chain: peerChain, visiting_from: "Officina" });
+    const roster = voice.roster();
+    expect(roster.find((p) => p.publicKey === "peer")?.visitingFrom).toBe("Officina");
+    expect(roster.find((p) => p.publicKey === "me")?.visitingFrom).toBeUndefined();
+  });
+
+  it("keeps a visitor's hub across a roster update, which does not carry it", async () => {
+    const { voice, push } = await joined("ok", { public_key: "peer", sender_id: 2, device_record: peerRecord, device_chain: peerChain, visiting_from: "Officina" });
+    push({ type: "voice_roster_update", channel_id: "room", participants: [{ public_key: "me", sender_id: 1 }, { public_key: "peer", sender_id: 2, display_name: "Peer" }] });
+    for (let i = 0; i < 20 && voice.roster().find((p) => p.publicKey === "peer")?.displayName !== "Peer"; i++) await tick();
+    expect(voice.roster().find((p) => p.publicKey === "peer")?.visitingFrom).toBe("Officina");
+  });
 });

@@ -95,6 +95,8 @@ export interface Participant {
   displayName?: string;
   /** The device this participant joined with; absent for a keyless join (nothing is wrapped to it). */
   deviceId?: string;
+  /** An alliance-voice visitor: the hub that vouched for them. Render the name as mediated ("name · hub"), never as a local member. */
+  visitingFrom?: string;
 }
 
 export interface Zone {
@@ -220,6 +222,7 @@ function participant(v: unknown): Participant | undefined {
     senderId,
     displayName: typeof r.display_name === "string" ? r.display_name : undefined,
     deviceId: typeof rec?.device_id === "string" ? rec.device_id : undefined,
+    visitingFrom: typeof r.visiting_from === "string" ? r.visiting_from : undefined,
   };
 }
 

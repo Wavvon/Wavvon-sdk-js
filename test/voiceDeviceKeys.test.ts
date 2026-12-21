@@ -124,4 +124,11 @@ describe("voice keys on device keys", () => {
     for (let i = 0; i < 20 && !remote.size; i++) await tick();
     expect([...remote.keys()]).toEqual(["peer/5"]);
   });
+
+  it("tells an alliance visitor by the hub that vouched for them", async () => {
+    const { voice } = await joined("ok", { public_key: "peer", sender_id: 2, device_record: peerRecord, device_chain: peerChain, visiting_from: "Officina" });
+    const roster = voice.roster();
+    expect(roster.find((p) => p.publicKey === "peer")?.visitingFrom).toBe("Officina");
+    expect(roster.find((p) => p.publicKey === "me")?.visitingFrom).toBeUndefined();
+  });
 });

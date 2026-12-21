@@ -571,6 +571,8 @@ export interface RecoveryGuardians {
   passkeys: RegisteredPasskey[];
   friends: { friend_id: string; salt: string; commitment: string; friend_hubs: string[]; accepted_at: number }[];
   offers_admin_guardian: boolean;
+  /** The hub admins' own words on how they decide as a guardian; null when unset, absent from a hub without `recovery.admin.guardiantext`. */
+  admin_guardian_text?: string | null;
   hub_pubkey: string;
 }
 

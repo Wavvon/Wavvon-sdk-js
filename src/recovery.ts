@@ -18,7 +18,7 @@ import { getControlChain, postControlChain, type ControlAnswer } from "./control
 import { toEveryHub, type FanOut } from "./devices.js";
 import { WavvonError } from "./errors.js";
 import { getHomeHubDesignation, homeHubListHash, type HomeHubList } from "./homeHub.js";
-import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import { IdentityKeys } from "./identityKeys.js";
 import {
   buildGuardianAcceptance,
@@ -77,7 +77,7 @@ export async function hubPubkey(hub: HubTarget, opts?: HubCallOptions): Promise<
 /** `{url, hub_pubkey}` for each home hub, read from each hub's `/info`. */
 export async function policyHubs(urls: readonly string[], opts?: HubCallOptions): Promise<PolicyHub[]> {
   const out: PolicyHub[] = [];
-  for (const url of urls) out.push({ url: trim(url), hub_pubkey: await hubPubkey(url, opts) });
+  out.push(...(await Promise.all(urls.map(async (url) => ({ url: trim(url), hub_pubkey: await hubPubkey(url, opts) })))));
   return out;
 }
 
@@ -220,24 +220,21 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
   let chain: ControlChain | null = null;
   let policy: RecoveryPolicy | null = null;
   let list: HomeHubList | null = null;
-  for (const hub of where) {
-    try {
-      const c = await getControlChain(hub, identityId, opts);
-      if (c && (!chain || c.sequence > chain.sequence)) chain = c;
-    } catch {
-      // another hub may serve it
-    }
+  for (const answer of await fromEveryHub(where, (hub) => getControlChain(hub, identityId, opts))) {
+    // another hub may serve it
+    const c = answer.ok ? answer.value : null;
+    if (c && (!chain || c.sequence > chain.sequence)) chain = c;
   }
   if (!chain) throw new ControlChainError("no hub served the identity's control chain");
-  for (const hub of where) {
-    try {
-      const p = await getRecoveryPolicy(hub, identityId, opts);
-      if (p && (!policy || p.sequence > policy.sequence)) policy = p;
-      const l = await getHomeHubDesignation(hub, identityId, { ...opts, chain });
-      if (l && (!list || l.sequence > list.sequence)) list = l;
-    } catch {
-      // as above
-    }
+  const known = chain;
+  const held = await fromEveryHub(where, (hub) =>
+    Promise.all([getRecoveryPolicy(hub, identityId, opts).catch(() => null), getHomeHubDesignation(hub, identityId, { ...opts, chain: known }).catch(() => null)]),
+  );
+  for (const answer of held) {
+    if (!answer.ok) continue;
+    const [p, l] = answer.value;
+    if (p && (!policy || p.sequence > policy.sequence)) policy = p;
+    if (l && (!list || l.sequence > list.sequence)) list = l;
   }
   if (!policy) throw new WavvonError("this identity has no recovery policy");
   if (!list) throw new WavvonError("no hub served the identity's home hub list");
@@ -447,7 +444,9 @@ export async function publishRecoveryPolicy(
   let sequence = body.sequence;
   if (sequence === undefined) {
     let current = 0;
-    for (const h of body.home_hubs) current = Math.max(current, (await getRecoveryPolicy(h.url, keys.identityId, opts).catch(() => null))?.sequence ?? 0);
+    for (const answer of await fromEveryHub(body.home_hubs.map((h) => h.url), (hub) => getRecoveryPolicy(hub, keys.identityId, opts))) {
+      if (answer.ok) current = Math.max(current, answer.value?.sequence ?? 0);
+    }
     sequence = current + 1;
   }
   const policy = keys.signRecoveryPolicy({ ...body, sequence, issued_at: body.issued_at ?? now() });

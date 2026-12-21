@@ -15,7 +15,7 @@ import {
   type ControllerCandidate,
 } from "./control.js";
 import { HubError } from "./errors.js";
-import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { fromEveryHub, hubCall, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 
 /** What a hub answers to a published chain. */
 export interface ControlAnswer {
@@ -80,11 +80,13 @@ export async function readControlChain(
 ): Promise<ReadControlChainResult> {
   const sources: ControlSource[] = [];
   const valid: { chain: ControlChain; source: ControlSource }[] = [];
-  for (const hub of hubs) {
-    const source: ControlSource = { hubUrl: hubUrlOf(hub) };
+  const answers = await fromEveryHub(hubs, (hub) => getControlChain(hub, identityId, opts));
+  for (const answer of answers) {
+    const source: ControlSource = { hubUrl: answer.hubUrl };
     sources.push(source);
     try {
-      const chain = await getControlChain(hub, identityId, opts);
+      if (!answer.ok) throw answer.error;
+      const chain = answer.value;
       if (!chain) {
         source.error = new HubError(404, "no chain");
         continue;

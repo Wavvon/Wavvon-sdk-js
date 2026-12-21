@@ -40,17 +40,25 @@ export interface FanOut {
   failed: { hubUrl: string; error: unknown }[];
 }
 
-/** Runs `write` against every hub; never stops at the first failure. */
+/**
+ * Runs `write` against every hub at once; never stops at the first failure.
+ * It takes as long as the slowest hub, not the sum of them.
+ */
 export async function toEveryHub(hubs: readonly HubTarget[], write: (hub: string) => Promise<unknown>): Promise<FanOut> {
+  const results = await Promise.all(
+    hubs.map(hubUrlOf).map(async (hubUrl) => {
+      try {
+        await write(hubUrl);
+        return { hubUrl, error: undefined, ok: true };
+      } catch (error) {
+        return { hubUrl, error, ok: false };
+      }
+    }),
+  );
   const out: FanOut = { accepted: [], failed: [] };
-  for (const hub of hubs) {
-    const url = hubUrlOf(hub);
-    try {
-      await write(url);
-      out.accepted.push(url);
-    } catch (error) {
-      out.failed.push({ hubUrl: url, error });
-    }
+  for (const r of results) {
+    if (r.ok) out.accepted.push(r.hubUrl);
+    else out.failed.push({ hubUrl: r.hubUrl, error: r.error });
   }
   return out;
 }

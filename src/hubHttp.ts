@@ -1,4 +1,4 @@
-import { HubError } from "./errors.js";
+import { HubError, HubUnavailableError } from "./errors.js";
 import { fetchWithRetry, type RetryOptions } from "./retry.js";
 
 /** A hub by URL, or a `WavvonClient` (only its `hubUrl` is used). */
@@ -42,4 +42,42 @@ export async function hubCall(
   );
   if (!res.ok && !init.allow?.includes(res.status)) throw new HubError(res.status, await res.text());
   return res;
+}
+
+/**
+ * How long a read that merges what every hub says still waits for the others
+ * once one hub has answered. Several home hubs exist so that one that is down
+ * holds nothing up.
+ */
+export const SLOW_HUB_GRACE_MS = 3000;
+
+/** One hub's answer to {@link fromEveryHub}. */
+export type HubAnswer<T> = { hubUrl: string; ok: true; value: T } | { hubUrl: string; ok: false; error: unknown };
+
+/**
+ * Runs `read` against every hub at once and returns each hub's answer, in the
+ * hubs' order. Once one hub has answered, the others get
+ * {@link SLOW_HUB_GRACE_MS} more; a hub still silent then is a
+ * `HubUnavailableError`.
+ */
+export async function fromEveryHub<T, H extends HubTarget = HubTarget>(hubs: readonly H[], read: (hub: H) => Promise<T>): Promise<HubAnswer<T>[]> {
+  const out: (HubAnswer<T> | undefined)[] = hubs.map(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let graceOver!: () => void;
+  const grace = new Promise<void>((resolve) => (graceOver = resolve));
+  const all = Promise.all(
+    hubs.map(async (hub, i) => {
+      const hubUrl = hubUrlOf(hub);
+      try {
+        const value = await read(hub);
+        out[i] = { hubUrl, ok: true, value };
+        timer ??= setTimeout(graceOver, SLOW_HUB_GRACE_MS);
+      } catch (error) {
+        out[i] = { hubUrl, ok: false, error };
+      }
+    }),
+  );
+  await Promise.race([all, grace]);
+  if (timer !== undefined) clearTimeout(timer);
+  return hubs.map((hub, i) => out[i] ?? { hubUrl: hubUrlOf(hub), ok: false, error: new HubUnavailableError("no answer while the other hubs had answered") });
 }

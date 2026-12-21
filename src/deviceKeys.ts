@@ -32,7 +32,7 @@ import { postDeviceRevocation, toEveryHub } from "./devices.js";
 import { DeviceDetachedError, HubError, RecipientHasNoDevicesError, WavvonError } from "./errors.js";
 import type { EventStream } from "./events.js";
 import { getHomeHubDesignation, type HomeHubList } from "./homeHub.js";
-import { hubCall, type HubCallOptions } from "./hubHttp.js";
+import { fromEveryHub, hubCall, type HubCallOptions } from "./hubHttp.js";
 import { NoHomeHubError } from "./identityControl.js";
 import { IdentityKeys } from "./identityKeys.js";
 import type { RevocationEntry } from "./identityWire.js";
@@ -379,13 +379,17 @@ export class Devices {
     if (!chain.verifyCert(this.ownCert())) await this.detached(undefined);
     const hubs = await this.homeHubs();
     const record = await this.ownRecord();
-    for (const hub of this.withOwnHub(hubs)) {
-      try {
-        await hubCall(hub, `/identity/${record.identity_id}/device-keys`, { method: "PUT", body: { record } }, this.http());
-      } catch (e) {
-        if (isConflict(e, "device_detached") || isConflict(e, "device_retired")) await this.detached(record);
-        if (hub === this.client.hubUrl) throw e;
-      }
+    const failed = await Promise.all(
+      this.withOwnHub(hubs).map((hub) =>
+        hubCall(hub, `/identity/${record.identity_id}/device-keys`, { method: "PUT", body: { record } }, this.http()).then(
+          () => null,
+          (e: unknown) => ({ hub, e }),
+        ),
+      ),
+    );
+    for (const { hub, e } of failed.filter((f) => f !== null)) {
+      if (isConflict(e, "device_detached") || isConflict(e, "device_retired")) await this.detached(record);
+      if (hub === this.client.hubUrl) throw e;
     }
     await this.reportSeen(record);
     return record;
@@ -490,12 +494,16 @@ export class Devices {
 
   /** Posts a retirement or idle policy to every home hub; the program's own hub must take it. */
   private async toHomeHubs(path: string, method: "PUT" | "POST", body: unknown): Promise<void> {
-    for (const hub of this.withOwnHub(await this.homeHubs())) {
-      try {
-        await hubCall(hub, path, { method, body }, this.http());
-      } catch (e) {
-        if (hub === this.client.hubUrl) throw e;
-      }
+    const failed = await Promise.all(
+      this.withOwnHub(await this.homeHubs()).map((hub) =>
+        hubCall(hub, path, { method, body }, this.http()).then(
+          () => null,
+          (e: unknown) => ({ hub, e }),
+        ),
+      ),
+    );
+    for (const { hub, e } of failed.filter((f) => f !== null)) {
+      if (hub === this.client.hubUrl) throw e;
     }
   }
 
@@ -666,9 +674,14 @@ export class Devices {
 
     const sources: { list: WireList; hub?: string }[] = [{ list: primary, hub: hint }];
     let chain = await this.checkChain(identityId, primary.control, hint);
-    for (const hub of await this.otherHomeHubs(identityId, chain, hint)) {
+    const others = await this.otherHomeHubs(identityId, chain, hint);
+    const lists = await fromEveryHub(others, async (hub) => (await (await hubCall(hub, `/identity/${identityId}/device-keys`, {}, this.http({ maxAttempts: 2 }))).json()) as WireList);
+    for (const answer of lists) {
+      // another home hub only adds what it knows; one that does not answer hides nothing new
+      if (!answer.ok) continue;
+      const hub = answer.hubUrl;
       try {
-        const list = (await (await hubCall(hub, `/identity/${identityId}/device-keys`, {}, this.http({ maxAttempts: 2 }))).json()) as WireList;
+        const list = answer.value;
         chain = await this.checkChain(identityId, list.control, hub);
         sources.push({ list, hub });
       } catch (e) {

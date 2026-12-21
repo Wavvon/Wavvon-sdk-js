@@ -358,6 +358,23 @@ export class Devices {
     return this.published;
   }
 
+  /**
+   * The record a voice join carries. Voice needs no home hub: the record
+   * travels inline in `voice_join`, and the hub and every peer check it
+   * against the chain sent with it. With a home hub it is also published, as
+   * for DMs; without one it is only checked against this identity's chain.
+   */
+  async voiceRecord(): Promise<DeviceKeyRecord> {
+    try {
+      return await this.ensurePublished();
+    } catch (e) {
+      if (!(e instanceof NoHomeHubError)) throw e;
+    }
+    const chain = await this.ownChain();
+    if (!chain.verifyCert(this.ownCert())) await this.detached(undefined);
+    return this.ownRecord();
+  }
+
   private async publish(): Promise<DeviceKeyRecord> {
     await this.client.requireCapability("dms.devices");
     const chain = await this.ownChain();

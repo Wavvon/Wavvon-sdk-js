@@ -473,6 +473,24 @@ describe("Devices", () => {
     expect(hub.devices.size).toBe(0);
   });
 
+  it("gives voice a signed record with no home hub, publishing and designating nothing", async () => {
+    const hub = fakeHub();
+    const keys = await IdentityKeys.create();
+    hub.chains.set(keys.identityId, [...keys.controlChain]);
+    const alice = party(hub, keys);
+    const record = await alice.client.devices().voiceRecord();
+    expect(record.identity_id).toBe(keys.identityId);
+    expect(record.device_id).toBe((await alice.client.devices().ownKey()).deviceId);
+    expect(hub.designations.size).toBe(0);
+    expect(hub.devices.size).toBe(0);
+  });
+
+  it("gives voice the published record once a home hub exists", async () => {
+    const { hub, alice, A } = await setup();
+    const record = await alice.client.devices().voiceRecord();
+    expect(hub.devices.get(A.identityId)!.has(record.device_id)).toBe(true);
+  });
+
   it("follows dm_devices_changed: the list is read again and the change is announced", async () => {
     const { hub, alice, B } = await setup();
     await alice.dms.sendText("c1", "hi");

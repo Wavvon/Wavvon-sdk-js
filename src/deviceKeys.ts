@@ -730,14 +730,15 @@ export class Devices {
 
   private async otherHomeHubs(identityId: string, chain: ControlChain, hint: string | undefined): Promise<string[]> {
     if (identityId === this.ownIdentityOrUndefined()) return (await this.homeHubs().catch(() => [] as string[])).filter((h) => h !== this.client.hubUrl);
+    // Both asked at once; the program's own hub's answer wins.
+    const wheres = [this.client.hubUrl, hint].filter((h): h is string => !!h);
+    const answers = await fromEveryHub(wheres, (where) => getHomeHubDesignation(where, identityId, { ...this.http({ maxAttempts: 2 }), chain }));
     let list: HomeHubList | null = null;
-    for (const where of [this.client.hubUrl, hint].filter((h): h is string => !!h)) {
-      try {
-        list = await getHomeHubDesignation(where, identityId, { ...this.http({ maxAttempts: 2 }), chain });
-      } catch {
-        list = null;
+    for (const a of answers) {
+      if (a.ok && a.value) {
+        list = a.value;
+        break;
       }
-      if (list) break;
     }
     return (list?.hubs ?? []).map(trim).filter((h) => h !== this.client.hubUrl && h !== hint);
   }

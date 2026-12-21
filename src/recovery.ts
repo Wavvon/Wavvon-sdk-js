@@ -404,13 +404,10 @@ export class RecoveryAttempt {
 
   private async headChain(opts?: HubCallOptions): Promise<ControlChain> {
     let best: ControlChain | undefined;
-    for (const hub of this.state.home_hub_urls) {
-      try {
-        const c = await getControlChain(hub, this.identityId, opts);
-        if (c && (!best || c.sequence > best.sequence)) best = c;
-      } catch {
-        // another home hub may serve it
-      }
+    for (const answer of await fromEveryHub(this.state.home_hub_urls, (hub) => getControlChain(hub, this.identityId, opts))) {
+      // another home hub may serve it
+      const c = answer.ok ? answer.value : null;
+      if (c && (!best || c.sequence > best.sequence)) best = c;
     }
     if (!best) throw new ControlChainError("no home hub served the chain");
     return best;

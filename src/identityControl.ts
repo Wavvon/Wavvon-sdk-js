@@ -96,16 +96,9 @@ export interface RefreshControlResult {
 export async function refreshControl(keys: IdentityKeys, hubs: readonly HubTarget[], opts: HubCallOptions = {}): Promise<RefreshControlResult> {
   const read = await readControlChain(hubs, keys.identityId, { ...opts, known: keys.chain });
   const change = read.chain && read.verdict !== "loses" ? await keys.adoptChain(read.chain.records) : ({ verdict: "same" } as ChainChange);
-  const republished: string[] = [];
-  for (const s of read.sources) {
-    if (!s.behind && s.sequence !== undefined) continue;
-    try {
-      await postControlChain(s.hubUrl, keys.identityId, keys.controlChain, opts);
-      republished.push(s.hubUrl);
-    } catch {
-      // a hub that never met the identity, or is down: nothing to fix there now
-    }
-  }
+  // a hub that never met the identity, or is down: nothing to fix there now
+  const behind = read.sources.filter((s) => s.behind || s.sequence === undefined).map((s) => s.hubUrl);
+  const republished = (await toEveryHub(behind, (hub) => postControlChain(hub, keys.identityId, keys.controlChain, opts))).accepted;
   return { change, sources: read.sources, republished };
 }
 

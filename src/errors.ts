@@ -76,8 +76,9 @@ export class RecipientHasNoDevicesError extends WavvonError {
 /**
  * This device was unlinked: its home hubs detached it after it went unused for
  * longer than its idle limit, it was retired or unlinked, or a recovery ended
- * its era. Its DM key is deleted. A linked device (`mustRelink`) has to be
- * linked again from the master.
+ * its era. Its DM key stays until the program calls `devices.retire()`; after
+ * that a master publishes a new device key on its next start, while a linked
+ * device (`mustRelink`) has to be linked again from the master.
  */
 export class DeviceDetachedError extends WavvonError {
   override name = "DeviceDetachedError";

@@ -149,6 +149,8 @@ export type KnownEvent =
       display_name: string | null;
       avatar: string | null;
       name_color?: string | null;
+      /** The worn crest, null when the member took it off; absent from a hub that does not send it (leave it as it was). */
+      crest?: components["schemas"]["WornCrest"] | null;
     }
   | { type: "member_status"; public_key: string; status: string | null; custom: string | null }
   | { type: "channels_updated" }

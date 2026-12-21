@@ -177,7 +177,7 @@ export async function startPasskeyLookup(hub: HubTarget, opts?: HubCallOptions):
   return (await hubCall(hub, "/recovery/passkey/lookups", { method: "POST" }, opts)).json() as Promise<PasskeyLookupStart>;
 }
 
-/** The state of a passkey lookup; `identity_ids` is filled once the page has run. */
+/** The state of a passkey lookup; `identity_ids` is filled once the page ran with a passkey that names someone (a wrong one leaves it open for another try). */
 export async function getPasskeyLookup(hub: HubTarget, lookupId: string, opts?: HubCallOptions): Promise<PasskeyLookup> {
   return (await hubCall(hub, `/recovery/passkey/lookups/${encodeURIComponent(lookupId)}`, {}, opts)).json() as Promise<PasskeyLookup>;
 }

@@ -325,7 +325,6 @@ export {
   type PinnedDevice,
 } from "./deviceKeys.js";
 export {
-  DEFAULT_IDLE_DAYS,
   IDLE_DAY_CHOICES,
   buildDeviceIdlePolicy,
   buildDeviceKeyRecord,

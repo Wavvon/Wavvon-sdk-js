@@ -17,7 +17,6 @@ import {
   type ControlRecord,
 } from "./control.js";
 import {
-  DEFAULT_IDLE_DAYS,
   buildDeviceKeyRecord,
   deviceDhPublic,
   generateDeviceDhSecret,
@@ -30,7 +29,7 @@ import {
   type DeviceKeyRetirement,
 } from "./deviceWire.js";
 import { postDeviceRevocation, toEveryHub } from "./devices.js";
-import { DeviceDetachedError, HubError, HubUnavailableError, RecipientHasNoDevicesError, WavvonError } from "./errors.js";
+import { DeviceDetachedError, HubError, RecipientHasNoDevicesError, WavvonError } from "./errors.js";
 import type { EventStream } from "./events.js";
 import { getHomeHubDesignation, type HomeHubList } from "./homeHub.js";
 import { hubCall, type HubCallOptions } from "./hubHttp.js";
@@ -109,14 +108,10 @@ export type DeviceEvent =
   | { type: "identity_conflict"; identityId: string; pinnedHead: string; fetchedHead: string }
   /** A hub served a control chain below the pin: show it as behind or hiding. */
   | { type: "control_behind"; identityId: string; hubUrl: string; pinnedSequence: number; servedSequence: number }
-  /** This device was unlinked; its DM key is deleted. */
+  /** This device was unlinked. Its DM key stays until the program calls `retire()`. */
   | { type: "device_detached"; deviceId: string; mustRelink: boolean; idleDays?: number }
   /** One of the user's own devices will be detached soon unless it is used. */
   | { type: "device_idle_warning"; deviceId: string; label: string; detachesAt: number }
-  /** The master revoked a detached device's subkey. */
-  | { type: "device_revoked"; deviceId: string; label: string; subkeyPubkey: string }
-  /** The master signed the idle limit of a linked device that had none (the user's choice at linking, else 90 days). */
-  | { type: "idle_limit_set"; deviceId: string; days: number }
   /** An identity's device list changed (socket event or a send refused with `devices_changed`). */
   | { type: "devices_changed"; identityId: string };
 
@@ -475,21 +470,13 @@ export class Devices {
   }
 
   /**
-   * This device was unlinked: it gives itself up with its own signature (when
-   * its record still verifies), deletes its DM key and reports it. It must be
-   * linked again.
+   * This device was unlinked: reported as an event and an error. Giving
+   * itself up (`retire()`, which also deletes its DM key) is the program's
+   * call.
    */
   private async detached(record: DeviceKeyRecord | undefined, idleDays?: number): Promise<never> {
     const self = await this.load<StoredKey>("device/self");
     const deviceId = record?.device_id ?? self?.device_id ?? "";
-    if (record && this.keys) {
-      const ret = this.keys.signRetirement(record.device_id, "self", this.now());
-      const hubs = await this.homeHubs().catch(() => [] as string[]);
-      for (const hub of this.withOwnHub(hubs)) {
-        await hubCall(hub, `/identity/${ret.identity_id}/device-keys/${ret.device_id}/retire`, { method: "POST", body: ret }, this.http()).catch(() => undefined);
-      }
-    }
-    await this.drop("device/self");
     this.published = undefined;
     const mustRelink = !this.isMaster;
     this.emit({ type: "device_detached", deviceId, mustRelink, idleDays });
@@ -788,9 +775,10 @@ export class Devices {
   }
 
   /**
-   * Own list: is this device still in it; on the master, revoke detached
-   * subkeys and sign the idle limit of linked devices that have none; warn
-   * about devices about to go.
+   * Own list: reports when this device is no longer in it and warns about
+   * devices about to go. It signs, revokes and deletes nothing: what to do
+   * about a detached device is the program's call (`retire`, `unlink`,
+   * `setIdleDays`), with `list.detached` and the events to go on.
    */
   private async ownHousekeeping(list: DeviceList): Promise<void> {
     const self = await this.load<StoredKey>("device/self");
@@ -798,35 +786,6 @@ export class Devices {
       const det = list.detached.find((d) => d.record.device_id === self.device_id);
       if (det || list.retired.includes(self.device_id) || !list.chain.verifyCert(this.ownCert())) {
         await this.detached(det?.record, det?.idlePolicy?.max_idle_days).catch(() => undefined);
-      }
-    }
-    if (this.isMaster) {
-      const keys = this.keys!;
-      for (const d of list.detached) {
-        const subkey = d.record.signer_pubkey;
-        if (subkey === keys.publicKey || (await this.store.get(`revoked/${subkey}`)) !== undefined) continue;
-        try {
-          await this.revokeSubkey(subkey);
-          await this.store.set(`revoked/${subkey}`, "1");
-          this.emit({ type: "device_revoked", deviceId: d.record.device_id, label: d.record.label, subkeyPubkey: subkey });
-        } catch (e) {
-          if (!(e instanceof HubUnavailableError) && !(e instanceof HubError)) throw e;
-        }
-      }
-      for (const d of list.devices) {
-        if (d.isMaster || d.idlePolicy || d.record.signer_pubkey === keys.publicKey) continue;
-        const pendingKey = `idle/pending/${d.record.signer_pubkey}`;
-        const pending = await this.store.get(pendingKey);
-        const days = pending !== undefined ? Number(pending) : DEFAULT_IDLE_DAYS;
-        try {
-          const policy = keys.signIdlePolicy(d.record.device_id, days, 1, this.now());
-          await this.toHomeHubs(`/identity/${policy.identity_id}/device-keys/${d.record.device_id}/idle-policy`, "PUT", policy);
-          d.idlePolicy = policy;
-          await this.drop(pendingKey);
-          this.emit({ type: "idle_limit_set", deviceId: d.record.device_id, days });
-        } catch (e) {
-          if (!(e instanceof HubUnavailableError) && !(e instanceof HubError)) throw e;
-        }
       }
     }
     const now = this.now();

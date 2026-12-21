@@ -51,8 +51,6 @@ export interface DeviceIdlePolicy {
 
 /** The idle choices the design offers (days); 0 is "never". */
 export const IDLE_DAY_CHOICES = [7, 30, 90, 180, 365, 0] as const;
-/** The idle limit the master signs for a linked device when the user chose none (identity-control-ux.md §5). */
-export const DEFAULT_IDLE_DAYS = 90;
 
 const DEVICE_ID = /^[0-9a-f]{32}$/;
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/;

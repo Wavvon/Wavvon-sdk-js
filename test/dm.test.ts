@@ -7,6 +7,9 @@ import {
   NoHomeHubError,
   RecipientHasNoDevicesError,
   WavvonClient,
+  acceptGuardianRole,
+  decodeDmPlaintext,
+  friendGuardian,
   generateSubkeySeed,
   publicKeyOfSeed,
   publishHomeHubs,
@@ -307,6 +310,21 @@ describe("Dms (envelope v3)", () => {
     expect(alice.events.some((e) => e.type === "devices_changed")).toBe(true);
   });
 
+  it("carries a guardian invitation and its acceptance both ways, and drops a guardian object it does not know", async () => {
+    const { alice, bob, A, B } = await setup();
+    await alice.dms.send("c1", { content: "Will you be my recovery guardian?", guardian: { type: "invitation", identity_id: A.identityId } });
+    const acceptance = acceptGuardianRole(B, A.identityId, 7);
+    await bob.dms.send("c1", { content: "Accepted", guardian: { type: "acceptance", acceptance } });
+    const seenByBob = await bob.dms.messages("c1");
+    expect(seenByBob[0]!.content?.guardian).toEqual({ type: "invitation", identity_id: A.identityId });
+    const seenByAlice = await alice.dms.messages("c1");
+    expect(seenByAlice[0]!.content?.guardian).toEqual({ type: "invitation", identity_id: A.identityId });
+    expect(seenByAlice[1]!.content?.guardian).toEqual({ type: "acceptance", acceptance });
+    expect((await friendGuardian(A.identityId, acceptance)).friend_id).toBe(B.identityId);
+    const odd = decodeDmPlaintext(new TextEncoder().encode(JSON.stringify({ content: "x", guardian: { type: "invitation", identity_id: "not hex" } })));
+    expect(odd).toEqual({ content: "x" });
+  });
+
   it("reads its own sent messages from the stash, and says when this device has no copy", async () => {
     const { alice, A } = await setup();
     await alice.dms.send("c1", { content: "mine" });
@@ -550,6 +568,22 @@ describe("Devices", () => {
     const list = await alice.client.devices().list(A.identityId, { fresh: true });
     expect(list.detached.map((d) => d.record.device_id)).toContain(phoneId);
     expect(hub.revoked).toEqual([]);
+  });
+
+  it("a device that retired itself is in list.retired for the master that had seen it, though the hub dropped its record", async () => {
+    const { hub, alice, A } = await setup();
+    const phone = party(hub, await link(A));
+    await phone.client.devices().start();
+    const phoneId = (await phone.client.devices().ownKey()).deviceId;
+    await alice.client.devices().list(A.identityId, { fresh: true });
+    await phone.client.devices().retire();
+    const list = await alice.client.devices().list(A.identityId, { fresh: true });
+    expect(list.devices.map((d) => d.record.device_id)).not.toContain(phoneId);
+    expect(list.retired).toContain(phoneId);
+    // One that never saw the record cannot check the device's own signature.
+    const stranger = party(hub, A);
+    const theirs = await stranger.client.devices().list(A.identityId, { fresh: true });
+    expect(theirs.retired).not.toContain(phoneId);
   });
 
   it("the master unlinks a device: its DM key is retired and its subkey revoked; a linked device may only remove itself", async () => {

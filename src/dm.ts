@@ -335,7 +335,7 @@ export class Dms {
       // A ratchet cannot read its own output: keep what we sent.
       let stashed = true;
       try {
-        await this.store.set(`own/${m.id}`, JSON.stringify({ content: message.content, attachments: message.attachments }));
+        await this.store.set(`own/${m.id}`, new TextDecoder().decode(encodeDmPlaintext(message)));
       } catch {
         stashed = false;
       }

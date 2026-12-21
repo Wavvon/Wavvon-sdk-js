@@ -150,6 +150,38 @@ export function passkeyProofPageUrl(hub: HubTarget, identityId: string, requestI
   return `${hubUrlOf(hub)}/recovery/passkey?identity=${identityId}&request=${encodeURIComponent(requestId)}`;
 }
 
+/** A passkey lookup started at a hub (`startPasskeyLookup`). */
+export interface PasskeyLookupStart {
+  lookup_id: string;
+  /** Open it in a browser on the device that holds the passkey. */
+  page_url: string;
+  rp_id: string;
+  expires_at: number;
+}
+
+/** A passkey lookup: `identity_ids` is null until the hub's page has reported. */
+export interface PasskeyLookup {
+  rp_id: string;
+  challenge: string;
+  expires_at: number;
+  identity_ids: string[] | null;
+}
+
+/**
+ * Starts finding an identity by a discoverable passkey at `hub`, for a device
+ * that has nothing else (identity-recovery-flow.md §1). No session. Open
+ * `page_url` in a browser, then read the result with `getPasskeyLookup`.
+ * Capability `recovery.passkey.lookup`.
+ */
+export async function startPasskeyLookup(hub: HubTarget, opts?: HubCallOptions): Promise<PasskeyLookupStart> {
+  return (await hubCall(hub, "/recovery/passkey/lookups", { method: "POST" }, opts)).json() as Promise<PasskeyLookupStart>;
+}
+
+/** The state of a passkey lookup; `identity_ids` is filled once the page ran with a passkey that names someone (a wrong one leaves it open for another try). */
+export async function getPasskeyLookup(hub: HubTarget, lookupId: string, opts?: HubCallOptions): Promise<PasskeyLookup> {
+  return (await hubCall(hub, `/recovery/passkey/lookups/${encodeURIComponent(lookupId)}`, {}, opts)).json() as Promise<PasskeyLookup>;
+}
+
 // ---- the recovering device ----
 
 /** What the recovering device keeps while a request runs. It holds secrets: persist it as privately as a key file. */

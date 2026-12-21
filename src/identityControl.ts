@@ -8,9 +8,9 @@ import { ControlChainError, type ControlChain, type ControllerCandidate } from "
 import { listControllerCandidates, postControlChain, postControllerCandidate, readControlChain, type ControlSource } from "./controlRest.js";
 import { listDeviceCerts, listDeviceRevocations, toEveryHub, type FanOut } from "./devices.js";
 import { deviceIdlePolicyHash, verifyDeviceIdlePolicy, type DeviceIdlePolicy } from "./deviceWire.js";
-import { WavvonError } from "./errors.js";
+import { HubUnavailableError, WavvonError } from "./errors.js";
 import { getHomeHubDesignation, homeHubListHash, putHomeHubDesignation, type HomeHubList } from "./homeHub.js";
-import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import type { ChainChange, IdentityKeys } from "./identityKeys.js";
 import { revocationSigningBytes } from "./identityWire.js";
 import { recoveryPolicyHash, recoveryPolicySigningBytes, type RecoveryPolicy } from "./recoveryWire.js";
@@ -34,14 +34,14 @@ export async function readHomeHubs(hubs: readonly HubTarget[], chain: ControlCha
   let best: HomeHubList | null = null;
   let answered = false;
   let last: unknown;
-  for (const hub of hubs) {
-    try {
-      const list = await getHomeHubDesignation(hub, chain.identityId, { ...opts, chain });
-      answered = true;
-      if (list && (!best || list.sequence > best.sequence)) best = list;
-    } catch (e) {
-      last = e;
+  for (const answer of await fromEveryHub(hubs, (hub) => getHomeHubDesignation(hub, chain.identityId, { ...opts, chain }))) {
+    if (!answer.ok) {
+      last = answer.error;
+      continue;
     }
+    answered = true;
+    const list = answer.value;
+    if (list && (!best || list.sequence > best.sequence)) best = list;
   }
   if (!answered && hubs.length) throw last;
   return best;
@@ -96,16 +96,11 @@ export interface RefreshControlResult {
 export async function refreshControl(keys: IdentityKeys, hubs: readonly HubTarget[], opts: HubCallOptions = {}): Promise<RefreshControlResult> {
   const read = await readControlChain(hubs, keys.identityId, { ...opts, known: keys.chain });
   const change = read.chain && read.verdict !== "loses" ? await keys.adoptChain(read.chain.records) : ({ verdict: "same" } as ChainChange);
-  const republished: string[] = [];
-  for (const s of read.sources) {
-    if (!s.behind && s.sequence !== undefined) continue;
-    try {
-      await postControlChain(s.hubUrl, keys.identityId, keys.controlChain, opts);
-      republished.push(s.hubUrl);
-    } catch {
-      // a hub that never met the identity, or is down: nothing to fix there now
-    }
-  }
+  // a hub that never met the identity, or is down: nothing to fix there now
+  // A hub that did not answer the read is not written to: it would only hold
+  // the call up.
+  const behind = read.sources.filter((s) => s.behind || (s.sequence === undefined && !(s.error instanceof HubUnavailableError))).map((s) => s.hubUrl);
+  const republished = (await toEveryHub(behind, (hub) => postControlChain(hub, keys.identityId, keys.controlChain, opts))).accepted;
   return { change, sources: read.sources, republished };
 }
 
@@ -131,35 +126,42 @@ export async function liveState(keys: IdentityKeys, hubs: readonly HubTarget[], 
   const revoked = new Set<string>();
   const idle = new Map<string, DeviceIdlePolicy>();
   let policy: RecoveryPolicy | undefined;
-  for (const hub of hubs) {
-    for (const cert of await listDeviceCerts(hub, id, opts).catch(() => [])) if (chain.verifyCert(cert)) subkeys.add(cert.subkey_pubkey);
-    for (const r of await listDeviceRevocations(hub, id, opts).catch(() => [])) {
+  type Idle = { devices?: { idle_policy?: DeviceIdlePolicy }[] };
+  const readPolicy = async (hub: HubTarget): Promise<RecoveryPolicy | null> => {
+    const res = await hubCall(hub, `/identity/${id}/recovery-policy`, { allow: [404] }, opts);
+    return res.status === 404 ? null : ((await res.json()) as RecoveryPolicy);
+  };
+  const answers = await fromEveryHub(hubs, async (hub) => {
+    const [certs, revocations, keys, held] = await Promise.all([
+      listDeviceCerts(hub, id, opts).catch(() => []),
+      listDeviceRevocations(hub, id, opts).catch(() => []),
+      hubCall(hub, `/identity/${id}/device-keys`, {}, opts)
+        .then((res) => res.json() as Promise<Idle>)
+        // a hub that is down only hides what it knows
+        .catch(() => null),
+      readPolicy(hub).catch(() => null),
+    ]);
+    return { certs, revocations, keys, held };
+  });
+  for (const answer of answers) {
+    if (!answer.ok) continue;
+    const { certs, revocations, keys, held } = answer.value;
+    for (const cert of certs) if (chain.verifyCert(cert)) subkeys.add(cert.subkey_pubkey);
+    for (const r of revocations) {
       if (r.identity_id === id && chain.verifyControllerSignature(r.control_seq, revocationSigningBytes(r), r.signature)) revoked.add(r.subkey_pubkey);
     }
-    try {
-      const res = await hubCall(hub, `/identity/${id}/device-keys`, {}, opts);
-      const body = (await res.json()) as { devices?: { record: { signer_pubkey: string; signer_cert: unknown }; idle_policy?: DeviceIdlePolicy }[] };
-      for (const d of body.devices ?? []) {
-        const p = d.idle_policy;
-        if (p && verifyDeviceIdlePolicy(p, chain) && (idle.get(p.device_id)?.sequence ?? -1) < p.sequence) idle.set(p.device_id, p);
-      }
-    } catch {
-      // a hub that is down only hides what it knows
+    for (const d of keys?.devices ?? []) {
+      const p = d.idle_policy;
+      if (p && verifyDeviceIdlePolicy(p, chain) && (idle.get(p.device_id)?.sequence ?? -1) < p.sequence) idle.set(p.device_id, p);
     }
-    try {
-      const res = await hubCall(hub, `/identity/${id}/recovery-policy`, { allow: [404] }, opts);
-      if (res.status !== 404) {
-        const p = (await res.json()) as RecoveryPolicy;
-        if (
-          p.identity_id === id &&
-          chain.verifySignedRecord(p.control_seq, recoveryPolicySigningBytes(p), p.signature) &&
-          (!policy || p.sequence > policy.sequence)
-        ) {
-          policy = p;
-        }
-      }
-    } catch {
-      // as above
+    const p = held;
+    if (
+      p &&
+      p.identity_id === id &&
+      chain.verifySignedRecord(p.control_seq, recoveryPolicySigningBytes(p), p.signature) &&
+      (!policy || p.sequence > policy.sequence)
+    ) {
+      policy = p;
     }
   }
   for (const s of revoked) subkeys.delete(s);
@@ -187,8 +189,9 @@ export async function offerToBecomeMaster(keys: IdentityKeys, hubs: readonly Hub
 /** On the master: the candidates waiting at the home hubs, made against the current head by a live device. */
 export async function controllerCandidates(keys: IdentityKeys, hubs: readonly HubTarget[], opts: HubCallOptions = {}): Promise<ControllerCandidate[]> {
   const seen = new Map<string, ControllerCandidate>();
-  for (const hub of hubs) {
-    for (const c of await listControllerCandidates(hub, keys.identityId, opts).catch(() => [])) {
+  const answers = await fromEveryHub(hubs, (hub) => listControllerCandidates(hub, keys.identityId, opts));
+  for (const answer of answers) {
+    for (const c of answer.ok ? answer.value : []) {
       if (c.head_hash === keys.chain.headHash && c.subkey !== keys.publicKey) seen.set(c.candidate_pubkey, c);
     }
   }

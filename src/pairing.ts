@@ -7,7 +7,7 @@ import { toEveryHub } from "./devices.js";
 import { WavvonError, HubUnavailableError } from "./errors.js";
 import { NoHomeHubError } from "./identityControl.js";
 import { deviceFingerprint } from "./fingerprint.js";
-import { hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import { IdentityKeys } from "./identityKeys.js";
 import {
   buildPairingClaim,
@@ -95,13 +95,11 @@ async function pollStatusAny(
   const deadline = Date.now() + (opts.timeoutMs ?? 320_000);
   for (;;) {
     if (opts.signal?.aborted) throw new PairingError("aborted");
-    for (const hubUrl of hubs) {
-      let status: PairingStatus | undefined;
-      try {
-        status = await getPairingStatus(hubUrl, token, opts);
-      } catch (e) {
-        if (!(e instanceof HubUnavailableError)) continue;
-      }
+    const polls = await fromEveryHub(hubs, (hubUrl) => getPairingStatus(hubUrl, token, opts));
+    for (const poll of polls) {
+      if (!poll.ok && !(poll.error instanceof HubUnavailableError)) continue;
+      const hubUrl = poll.hubUrl;
+      const status = poll.ok ? poll.value : undefined;
       if (status?.state === "expired") throw new PairingError("expired");
       if (status && done(status)) return { hubUrl, status };
     }
@@ -291,13 +289,11 @@ export async function claimPairing(
   const label = deviceLabel.trim() || "New device";
   const claim = buildPairingClaim(seed, offer.pairing_token, subkeyPubkey, label);
   let mismatch = false;
-  for (const hubUrl of offer.home_hubs) {
-    let chain: ControlChain | null;
-    try {
-      chain = await getControlChain(hubUrl, offer.identity_id, opts);
-    } catch {
-      continue;
-    }
+  const chains = await fromEveryHub(offer.home_hubs, (hubUrl) => getControlChain(hubUrl, offer.identity_id, opts));
+  for (const answer of chains) {
+    if (!answer.ok) continue;
+    const hubUrl = answer.hubUrl;
+    const chain = answer.value;
     if (!chain || !verifyPairingOffer(offer, chain)) {
       mismatch = true;
       continue;

@@ -4,7 +4,8 @@ import type { SubkeyCert } from "./auth.js";
 import { bytesToHex, concatBytes, hexToBytes, u64le, utf8, writeStr } from "./bytes.js";
 import { signHex, verifySig, type ControlChain, type Signer } from "./control.js";
 import { HubError, HubUnavailableError } from "./errors.js";
-import { hubCall, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { fromEveryHub, hubCall, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { toEveryHub } from "./devices.js";
 import type { IdentityKeys } from "./identityKeys.js";
 
 /** One saved sticker (stickers.md section 2): a reference, never bytes. */
@@ -149,14 +150,12 @@ export class PrefsBlobSync {
     let best: PrefsSnapshot | null = null;
     let answered = false;
     let lastError: unknown;
-    for (const hub of this.opts.targets) {
-      let blob: SignedPrefsBlob | null;
-      try {
-        blob = await getPrefsBlob(hub, this.identityId, this.opts);
-      } catch (e) {
-        lastError = e;
+    for (const answer of await fromEveryHub(this.opts.targets, (hub) => getPrefsBlob(hub, this.identityId, this.opts))) {
+      if (!answer.ok) {
+        lastError = answer.error;
         continue;
       }
+      const blob = answer.value;
       answered = true;
       if (!blob || blob.identity_id !== this.identityId || !verifyPrefsBlob(blob, this.opts.keys.chain)) continue;
       if (best && blob.blob_version <= best.version) continue;
@@ -188,15 +187,8 @@ export class PrefsBlobSync {
     const version = this.version + 1;
     const keys = this.opts.keys;
     const blob = buildPrefsBlob(keys.deviceSigner, keys.subkeyCert, version, encryptPrefsBlob(contents, this.key));
-    let accepted = false;
-    for (const hub of this.opts.targets) {
-      try {
-        await putPrefsBlob(hub, blob, this.opts);
-        accepted = true;
-      } catch {
-        // unreachable, or another device won the race: pull() below sorts out which
-      }
-    }
+    // unreachable, or another device won the race: pull() below sorts out which
+    const accepted = (await toEveryHub(this.opts.targets, (hub) => putPrefsBlob(hub, blob, this.opts))).accepted.length > 0;
     if (accepted) {
       this.version = version;
       this.base = contents;

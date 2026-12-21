@@ -7,6 +7,9 @@ import {
   NoHomeHubError,
   RecipientHasNoDevicesError,
   WavvonClient,
+  acceptGuardianRole,
+  decodeDmPlaintext,
+  friendGuardian,
   generateSubkeySeed,
   publicKeyOfSeed,
   publishHomeHubs,
@@ -305,6 +308,21 @@ describe("Dms (envelope v3)", () => {
     expect(((await bobPhone.dms.messages("c1"))[0]!.error as DmError).kind).toBe("not_for_this_device");
     expect(texts(await bob.dms.messages("c1"))).toEqual(["before", "after"]);
     expect(alice.events.some((e) => e.type === "devices_changed")).toBe(true);
+  });
+
+  it("carries a guardian invitation and its acceptance both ways, and drops a guardian object it does not know", async () => {
+    const { alice, bob, A, B } = await setup();
+    await alice.dms.send("c1", { content: "Will you be my recovery guardian?", guardian: { type: "invitation", identity_id: A.identityId } });
+    const acceptance = acceptGuardianRole(B, A.identityId, 7);
+    await bob.dms.send("c1", { content: "Accepted", guardian: { type: "acceptance", acceptance } });
+    const seenByBob = await bob.dms.messages("c1");
+    expect(seenByBob[0]!.content?.guardian).toEqual({ type: "invitation", identity_id: A.identityId });
+    const seenByAlice = await alice.dms.messages("c1");
+    expect(seenByAlice[0]!.content?.guardian).toEqual({ type: "invitation", identity_id: A.identityId });
+    expect(seenByAlice[1]!.content?.guardian).toEqual({ type: "acceptance", acceptance });
+    expect((await friendGuardian(A.identityId, acceptance)).friend_id).toBe(B.identityId);
+    const odd = decodeDmPlaintext(new TextEncoder().encode(JSON.stringify({ content: "x", guardian: { type: "invitation", identity_id: "not hex" } })));
+    expect(odd).toEqual({ content: "x" });
   });
 
   it("reads its own sent messages from the stash, and says when this device has no copy", async () => {

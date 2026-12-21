@@ -8,7 +8,7 @@ import { ControlChainError, type ControlChain, type ControllerCandidate } from "
 import { listControllerCandidates, postControlChain, postControllerCandidate, readControlChain, type ControlSource } from "./controlRest.js";
 import { listDeviceCerts, listDeviceRevocations, toEveryHub, type FanOut } from "./devices.js";
 import { deviceIdlePolicyHash, verifyDeviceIdlePolicy, type DeviceIdlePolicy } from "./deviceWire.js";
-import { WavvonError } from "./errors.js";
+import { HubUnavailableError, WavvonError } from "./errors.js";
 import { getHomeHubDesignation, homeHubListHash, putHomeHubDesignation, type HomeHubList } from "./homeHub.js";
 import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import type { ChainChange, IdentityKeys } from "./identityKeys.js";
@@ -97,7 +97,9 @@ export async function refreshControl(keys: IdentityKeys, hubs: readonly HubTarge
   const read = await readControlChain(hubs, keys.identityId, { ...opts, known: keys.chain });
   const change = read.chain && read.verdict !== "loses" ? await keys.adoptChain(read.chain.records) : ({ verdict: "same" } as ChainChange);
   // a hub that never met the identity, or is down: nothing to fix there now
-  const behind = read.sources.filter((s) => s.behind || s.sequence === undefined).map((s) => s.hubUrl);
+  // A hub that did not answer the read is not written to: it would only hold
+  // the call up.
+  const behind = read.sources.filter((s) => s.behind || (s.sequence === undefined && !(s.error instanceof HubUnavailableError))).map((s) => s.hubUrl);
   const republished = (await toEveryHub(behind, (hub) => postControlChain(hub, keys.identityId, keys.controlChain, opts))).accepted;
   return { change, sources: read.sources, republished };
 }

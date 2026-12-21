@@ -14,18 +14,46 @@ import type { ControlChain } from "./control.js";
 import { bytesToHex, concatBytes, hexToBytes, u32le, u64le, utf8, writeStr } from "./bytes.js";
 import { DmError } from "./errors.js";
 import type { components } from "./generated/schema.js";
+import type { GuardianAcceptance } from "./recoveryWire.js";
 
 export type Attachment = components["schemas"]["Attachment"];
+
+/**
+ * A recovery guardian invitation or its answer, riding in a DM (wire-format.md,
+ * "DM plaintext"). Nothing in it is trusted as received: verify an acceptance
+ * (`friendGuardian` does) and match its identity id to the invitation sent.
+ */
+export type GuardianMessage =
+  | { type: "invitation"; identity_id: string }
+  | { type: "acceptance"; acceptance: GuardianAcceptance }
+  | { type: "decline"; identity_id: string };
 
 /** What a DM carries inside its ciphertext (attachments ride inside, never beside). */
 export interface DmPlaintext {
   content: string;
   attachments?: Attachment[];
+  /** Only on a guardian invitation or its answer; `content` still reads as a sentence. */
+  guardian?: GuardianMessage;
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+function guardianOf(v: unknown): GuardianMessage | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const g = v as Record<string, unknown>;
+  if ((g.type === "invitation" || g.type === "decline") && typeof g.identity_id === "string" && HEX64.test(g.identity_id)) {
+    return { type: g.type, identity_id: g.identity_id };
+  }
+  if (g.type === "acceptance" && g.acceptance && typeof g.acceptance === "object") {
+    return { type: "acceptance", acceptance: g.acceptance as GuardianAcceptance };
+  }
+  return undefined;
 }
 
 export function encodeDmPlaintext(p: DmPlaintext): Uint8Array {
   const body: DmPlaintext = { content: p.content };
   if (p.attachments?.length) body.attachments = p.attachments;
+  if (p.guardian) body.guardian = p.guardian;
   return utf8(JSON.stringify(body));
 }
 
@@ -38,6 +66,8 @@ export function decodeDmPlaintext(bytes: Uint8Array): DmPlaintext {
   }
   const out: DmPlaintext = { content: typeof json.content === "string" ? json.content : "" };
   if (Array.isArray(json.attachments) && json.attachments.length) out.attachments = json.attachments;
+  const guardian = guardianOf(json.guardian);
+  if (guardian) out.guardian = guardian;
   return out;
 }
 

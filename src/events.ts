@@ -131,6 +131,16 @@ export type KnownEvent =
       device_label: string;
       opened_at: number;
     }
+  /** A recovery names this hub's admin as a guardian and waits for a decision, sent to every member holding `identity.recovery.approve`. A hint: the queue is `listAdminRecoveryRequests`. */
+  | {
+      type: "recovery_admin_decision_needed";
+      identity_id: string;
+      request_id: string;
+      request_hash: string;
+      factor_id: string;
+      device_label: string;
+      opened_at: number;
+    }
   | { type: "forum_event"; channel_id: string; event: Record<string, unknown> }
   | { type: "poll_vote_updated"; channel_id: string; poll_id: string; totals: Record<string, number> }
   | {
@@ -149,6 +159,8 @@ export type KnownEvent =
       display_name: string | null;
       avatar: string | null;
       name_color?: string | null;
+      /** The worn crest, null when the member took it off; absent from a hub that does not send it (leave it as it was). */
+      crest?: components["schemas"]["WornCrest"] | null;
     }
   | { type: "member_status"; public_key: string; status: string | null; custom: string | null }
   | { type: "channels_updated" }
@@ -272,6 +284,7 @@ const KNOWN_TYPES = new Set<string>([
   "identity_control_changed",
   "identity_recovery_requested",
   "recovery_approval_requested",
+  "recovery_admin_decision_needed",
   "forum_event",
   "poll_vote_updated",
   "soundboard_played",

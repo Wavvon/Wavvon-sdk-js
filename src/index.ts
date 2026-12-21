@@ -387,6 +387,7 @@ export {
   type Attachment,
   type DmEnvelopeV3,
   type DmPlaintext,
+  type GuardianMessage,
   type DmSlot,
   type DrSession,
   type RatchetKey,

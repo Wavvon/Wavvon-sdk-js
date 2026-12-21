@@ -43,6 +43,7 @@ const fixtures: Record<string, object> = {
   roles_updated: {},
   lagged: { count: 12 },
   recovery_attestation_requested: { request_id: "r1" },
+  recovery_admin_decision_needed: { identity_id: pk, request_id: "r1", request_hash: "h", factor_id: "admin-1", device_label: "Phone", opened_at: 5 },
   webhook_disabled: { webhook_id: "w", reason: "failures" },
   voice_joined: { channel_id: "c1", sender_id: 3, participants: [participant], voice_token: "t", may_speak: true },
   voice_participant_joined: { channel_id: "c1", participant },

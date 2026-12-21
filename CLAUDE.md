@@ -44,7 +44,7 @@ GitHub Actions workflow files: explain choices in the commit message.
      publication on every home hub, seen reports, the idle setting, device
      lists verified client-side (a hub may hide a device, never add one), the
      identity pins (id, chain sequence, head hash) and device pins with their
-     notices, the master's idle limits, and giving itself up when detached; `dm.ts`/`dmCrypto.ts` envelope v3 (body sealed once, one slot
+     notices, and the master's idle limits (signed only when called; reading a list signs, revokes and deletes nothing, it reports); `dm.ts`/`dmCrypto.ts` envelope v3 (body sealed once, one slot
      per device through a ratchet per device pair); `history.ts` the history
      bundle handed over at pairing; `voice.ts` the voice room
      (sdk-voice.md: crypto, keys wrapped to the device each listener joined with, pacing, events), `voiceTransport.ts` the transport
@@ -88,8 +88,10 @@ GitHub Actions workflow files: explain choices in the commit message.
   compatibility with pre-control identities. E2E DMs (`dm.ts`,
   `dmCrypto.ts`) never fall back to plaintext: that is the explicit
   `sendPlaintext`.
-- **Nothing automatic.** The SDK exposes actions (home hubs, policy,
-  transfer, unlink, idle limits); the program decides when to call them.
+- **Nothing automatic.** The SDK is a wrapper with no business logic: it
+  exposes actions (home hubs, policy, transfer, unlink, idle limits,
+  retire) and events, and the program decides when to call them. No default
+  value is ever signed, and reading never signs, revokes or deletes.
 
 Code is authoritative over docs. When they disagree, follow the hub code and
 report the doc bug to Wavvon-docs.

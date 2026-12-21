@@ -3,7 +3,6 @@ import type { SubkeyCert } from "./auth.js";
 import { bytesToHex, seedBytes } from "./bytes.js";
 import { isPubkeyHex, type ControlChain } from "./control.js";
 import { getControlChain } from "./controlRest.js";
-import type { KeyStore } from "./deviceKeys.js";
 import { toEveryHub } from "./devices.js";
 import { WavvonError, HubUnavailableError } from "./errors.js";
 import { NoHomeHubError } from "./identityControl.js";
@@ -195,14 +194,6 @@ export interface ApprovePairingOptions extends HubCallOptions {
   history?: HistoryMessage[];
   /** Keep attachments in the history bundle. Default true; drop them when the bundle would be too large. */
   includeAttachments?: boolean;
-  /**
-   * The idle limit the user chose in the link dialog, in days (0 = never).
-   * Kept in `store` (the one `Devices` uses) until the new device publishes
-   * its record; the master's `Devices` then signs it. Without a choice it
-   * signs `DEFAULT_IDLE_DAYS`.
-   */
-  idleDays?: number;
-  store?: KeyStore;
 }
 
 /**
@@ -221,7 +212,6 @@ export async function approvePairing(
     issuedAt: opts.now ?? Math.floor(Date.now() / 1000),
     fallbackHubs: [host.hubUrl],
   });
-  if (opts.idleDays !== undefined && opts.store) await opts.store.set(`idle/pending/${claim.subkeyPubkey}`, String(opts.idleDays));
   let history: { wrapped_history_key_hex: string; history_sha256: string } | undefined;
   if (opts.history) {
     const sealed = await sealHistory(opts.history, { includeAttachments: opts.includeAttachments });

@@ -507,17 +507,17 @@ describe("Devices", () => {
     alice.client.devices().stop();
   });
 
-  it("the master signs the 90-day idle limit of a linked device, or the one chosen at linking, and changes it", async () => {
+  it("signs an idle limit only when asked: reading the list signs nothing", async () => {
     const { hub, alice, A } = await setup();
     const phone = party(hub, await link(A));
     await phone.client.devices().start();
     const phoneId = (await phone.client.devices().ownKey()).deviceId;
-    expect(hub.devices.get(A.identityId)!.get(phoneId)!.idle_policy).toBeUndefined();
     await alice.client.devices().list(A.identityId, { fresh: true });
     const row = hub.devices.get(A.identityId)!.get(phoneId)!;
+    expect(row.idle_policy).toBeUndefined();
+    expect(await alice.client.devices().idleDays(phoneId)).toBe(0);
+    await alice.client.devices().setIdleDays(phoneId, 90);
     expect(row.idle_policy?.max_idle_days).toBe(90);
-    expect(alice.events.find((e) => e.type === "idle_limit_set")).toMatchObject({ deviceId: phoneId, days: 90 });
-    expect(await alice.client.devices().idleDays(phoneId)).toBe(90);
     await alice.client.devices().setIdleDays(phoneId, 30);
     expect(row.idle_policy?.max_idle_days).toBe(30);
     expect(row.idle_policy?.sequence).toBe(2);
@@ -525,17 +525,9 @@ describe("Devices", () => {
     const own = (await alice.client.devices().ownKey()).deviceId;
     await expect(alice.client.devices().setIdleDays(own, 7)).rejects.toThrow(/never detached/);
     await expect(phone.client.devices().setIdleDays(phoneId, 7)).rejects.toThrow(/only the master/);
-
-    const tablet = await link(A, "tablet");
-    alice.store.set(`idle/pending/${tablet.publicKey}`, "7");
-    const t = party(hub, tablet);
-    await t.client.devices().start();
-    await alice.client.devices().list(A.identityId, { fresh: true });
-    const tid = (await t.client.devices().ownKey()).deviceId;
-    expect(hub.devices.get(A.identityId)!.get(tid)!.idle_policy?.max_idle_days).toBe(7);
   });
 
-  it("a detached linked device gives itself up, deletes its key and must be linked again", async () => {
+  it("a detached linked device is told so and keeps its key until the program retires it", async () => {
     const { hub, A } = await setup();
     const phone = party(hub, await link(A));
     await phone.client.devices().start();
@@ -545,7 +537,19 @@ describe("Devices", () => {
     expect(err).toBeInstanceOf(DeviceDetachedError);
     expect((err as DeviceDetachedError).mustRelink).toBe(true);
     expect(phone.events.find((e) => e.type === "device_detached")).toMatchObject({ deviceId: before.deviceId, mustRelink: true });
-    expect(phone.store.get("device/self")).toBeUndefined();
+    expect(phone.store.get("device/self")).toBeDefined();
+    expect(hub.revoked).toEqual([]);
+  });
+
+  it("the master revokes nothing on its own: a device its hubs detached stays in list.detached", async () => {
+    const { hub, alice, A } = await setup();
+    const phone = party(hub, await link(A));
+    await phone.client.devices().start();
+    const phoneId = (await phone.client.devices().ownKey()).deviceId;
+    hub.devices.get(A.identityId)!.get(phoneId)!.detached_at = 5;
+    const list = await alice.client.devices().list(A.identityId, { fresh: true });
+    expect(list.detached.map((d) => d.record.device_id)).toContain(phoneId);
+    expect(hub.revoked).toEqual([]);
   });
 
   it("the master unlinks a device: its DM key is retired and its subkey revoked; a linked device may only remove itself", async () => {

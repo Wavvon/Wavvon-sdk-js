@@ -124,7 +124,6 @@ describe("pairing, both sides", () => {
     const hub = fakeHub();
     const { state, fetchImpl } = hub;
     const keys = await master(hub);
-    const store = new Map<string, string>();
 
     const host = await createPairingOffer(keys, [HUB], { fetch: fetchImpl });
     const offer = parsePairingCode(host.code);
@@ -135,8 +134,7 @@ describe("pairing, both sides", () => {
     expect(seen.fingerprint).toBe(claimed.fingerprint);
     expect(seen.deviceLabel).toBe("phone");
 
-    await approvePairing(host, keys, seen, { fetch: fetchImpl, idleDays: 30, store });
-    expect(store.get(`idle/pending/${claimed.subkeyPubkey}`)).toBe("30");
+    await approvePairing(host, keys, seen, { fetch: fetchImpl });
     const paired = await awaitPairingComplete(claimed, { ...noWait, fetch: fetchImpl });
 
     expect(verifySubkeyCert(paired.cert, await verifyControlChain(keys.identityId, keys.controlChain))).toBe(true);

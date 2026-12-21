@@ -269,7 +269,7 @@ program is a new device on every start):
 const client = new WavvonClient({ hubUrl, identity, keyStore: myStore });
 await client.devices().start(client.connect()); // publish on every home hub, report use daily, follow dm_devices_changed
 client.devices().onEvent((e) => {});            // device_added, device_key_changed, identity_changed, identity_conflict, device_detached, ...
-await client.devices().setIdleDays(deviceId, 30); // master only, per linked device: 7, 30, 90 (default), 180, 365, or 0 for never
+await client.devices().setIdleDays(deviceId, 30); // master only, per linked device: 7, 30, 90, 180, 365, or 0 for never; none is signed unless you call it
 
 const dms = client.dms();
 const conv = await dms.createConversation(peerPubkey);

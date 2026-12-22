@@ -22,7 +22,7 @@ export async function registerDeviceCert(client: WavvonClient, cert: SubkeyCert)
     body: cert as never,
     parseAs: "text",
   });
-  if (!res.response.ok) throw new HubError(res.response.status, String(res.error ?? ""));
+  if (!res.response.ok) throw new HubError(res.response.status, String(res.error ?? ""), res.response.headers);
 }
 
 export async function listDeviceRevocations(hub: HubTarget, identityId: string, opts?: HubCallOptions): Promise<RevocationEntry[]> {

@@ -233,7 +233,7 @@ export async function authenticate(
     return post("/auth/verify", verifyBody, signal);
   }, opts.retry);
 
-  if (!res.ok || isTransientStatus(res.status)) throw new HubError(res.status, await res.text());
+  if (!res.ok || isTransientStatus(res.status)) throw new HubError(res.status, await res.text(), res.headers);
   const body = (await res.json()) as { token: string; scope?: string; canonical_pubkey?: string };
   return {
     token: body.token,

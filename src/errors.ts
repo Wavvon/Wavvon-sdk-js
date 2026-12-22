@@ -32,11 +32,32 @@ export class HubUnavailableError extends WavvonError {
 /** A definitive refusal from the hub (4xx other than 429). */
 export class HubError extends WavvonError {
   override name = "HubError";
+  /**
+   * The refusal's fixed code (`x-wavvon-error-code`, on a hub advertising
+   * `errors.codes`): translate by it, and show `body` for a code you do not
+   * know. Absent from older hubs and from refusals that carry none.
+   */
+  readonly code?: string;
+  /** The values the refusal names, in the order the English text has them (`x-wavvon-error-args`). */
+  readonly args: string[];
   constructor(
     readonly status: number,
     readonly body: string,
+    headers?: Headers,
   ) {
     super(`hub answered ${status}: ${body}`);
+    this.code = headers?.get("x-wavvon-error-code") ?? undefined;
+    this.args = parseArgs(headers?.get("x-wavvon-error-args"));
+  }
+}
+
+function parseArgs(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const v: unknown = JSON.parse(raw);
+    return Array.isArray(v) ? v.map(String) : [];
+  } catch {
+    return [];
   }
 }
 

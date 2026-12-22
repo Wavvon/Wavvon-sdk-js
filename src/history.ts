@@ -110,7 +110,7 @@ export async function uploadHistory(hub: HubTarget, token: string, bundle: Uint8
     {},
     { idempotent: false },
   );
-  if (!res.ok) throw new HubError(res.status, await res.text());
+  if (!res.ok) throw new HubError(res.status, await res.text(), res.headers);
 }
 
 /** The new device downloads the bundle; the hub deletes it as it is read. `null` when there is none. */

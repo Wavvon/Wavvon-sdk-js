@@ -256,6 +256,7 @@ export {
   passkeyProofPageUrl,
   policyHubs,
   publishRecoveryPolicy,
+  putRecoveryPolicy,
   putRecoveryFriends,
   replicateRecoveryTotp,
   startPasskeyLookup,

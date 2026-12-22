@@ -67,6 +67,15 @@ export async function getRecoveryPolicy(hub: HubTarget, identityId: string, opts
   return res.status === 404 ? null : ((await res.json()) as RecoveryPolicy);
 }
 
+/**
+ * Stores a signed policy (`IdentityKeys.signRecoveryPolicy`) on one hub. `publishRecoveryPolicy`
+ * signs and stores on every home hub it names; this is for a caller that picks the hubs itself,
+ * such as one that skips a hub it knows is down and sends it the policy later.
+ */
+export async function putRecoveryPolicy(hub: HubTarget, policy: RecoveryPolicy, opts?: HubCallOptions): Promise<void> {
+  await hubCall(hub, `/identity/${policy.identity_id}/recovery-policy`, { method: "PUT", body: policy }, opts);
+}
+
 /** A hub's key, from `GET /info`: what a policy names for each home hub. */
 export async function hubPubkey(hub: HubTarget, opts?: HubCallOptions): Promise<string> {
   const info = (await (await hubCall(hub, "/info", {}, opts)).json()) as { public_key?: string };
@@ -458,7 +467,7 @@ export async function publishRecoveryPolicy(
   const policy = keys.signRecoveryPolicy({ ...body, sequence, issued_at: body.issued_at ?? now() });
   const out = await toEveryHub(
     policy.home_hubs.map((h) => h.url),
-    (hub) => hubCall(hub, `/identity/${keys.identityId}/recovery-policy`, { method: "PUT", body: policy }, opts),
+    (hub) => putRecoveryPolicy(hub, policy, opts),
   );
   return { policy, ...out };
 }

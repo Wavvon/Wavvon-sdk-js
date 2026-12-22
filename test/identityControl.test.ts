@@ -23,6 +23,8 @@ import {
   publicKeyOfSeed,
   publishHomeHubs,
   publishRecoveryPolicy,
+  putRecoveryPolicy,
+  getRecoveryPolicy,
   recoveryEvidenceHash,
   recoveryPolicyHash,
   recoveryPolicyWarnings,
@@ -306,6 +308,14 @@ async function guardedIdentity(hubs: ReturnType<typeof recoveryHubs>) {
 }
 
 describe("recovery by guardians", () => {
+  it("a policy signed here is stored on the hub chosen", async () => {
+    const hubs = recoveryHubs();
+    const { keys, policy } = await guardedIdentity(hubs);
+    const next = keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    await putRecoveryPolicy(HUB_A, next, { fetch: hubs.fetchImpl, retry: fast });
+    expect(await getRecoveryPolicy(HUB_A, keys.identityId, { fetch: hubs.fetchImpl, retry: fast })).toEqual(next);
+  });
+
   it("a new device proves K guardians, waits for the vouch, and becomes the master; every old device is unlinked", async () => {
     const hubs = recoveryHubs();
     const { keys, phrases, policy } = await guardedIdentity(hubs);

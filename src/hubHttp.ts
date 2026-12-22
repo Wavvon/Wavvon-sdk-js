@@ -40,7 +40,7 @@ export async function hubCall(
     {},
     { idempotent: method === "GET" || method === "PUT" },
   );
-  if (!res.ok && !init.allow?.includes(res.status)) throw new HubError(res.status, await res.text());
+  if (!res.ok && !init.allow?.includes(res.status)) throw new HubError(res.status, await res.text(), res.headers);
   return res;
 }
 

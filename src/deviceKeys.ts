@@ -412,7 +412,7 @@ export class Devices {
     if (res.response.ok) return;
     const body = String(res.error ?? "");
     if (res.response.status === 409 && body.includes("device_detached")) await this.detached(record);
-    throw new HubError(res.response.status, body);
+    throw new HubError(res.response.status, body, res.response.headers);
   }
 
   private seenTimer: ReturnType<typeof setInterval> | undefined;
@@ -586,7 +586,7 @@ export class Devices {
       params: { path: { pubkey }, query: hub ? { hub } : {} },
     });
     if (res.response.status === 404) throw new RecipientHasNoDevicesError(pubkey);
-    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);
     return this.ingest(pubkey, res.data as WireList, hub);
   }
 

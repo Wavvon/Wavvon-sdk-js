@@ -263,7 +263,7 @@ export class WavvonClient {
     if (!this.infoCache || refresh || this.infoStale) {
       const doFetch = this.opts.fetch ?? fetch;
       const res = await fetchWithRetry((signal) => doFetch(`${this.hubUrl}/info`, { signal }), this.opts.retry);
-      if (!res.ok) throw new HubError(res.status, await res.text());
+      if (!res.ok) throw new HubError(res.status, await res.text(), res.headers);
       const info = (await res.json()) as HubInfo;
       this.followKeyRotation(info);
       this.infoCache = info;
@@ -372,7 +372,7 @@ export class WavvonClient {
     // Ask before signing anything: a hub without alliance voice gets no login from us.
     const doFetch = this.opts.fetch ?? fetch;
     const res = await fetchWithRetry((signal) => doFetch(`${ownerUrl}/info`, { signal }), this.opts.retry);
-    if (!res.ok) throw new HubError(res.status, await res.text());
+    if (!res.ok) throw new HubError(res.status, await res.text(), res.headers);
     if (!((await res.json()) as HubInfo).capabilities?.includes("voice.alliance")) {
       throw new UnsupportedByHubError("voice.alliance");
     }
@@ -479,7 +479,7 @@ export class WavvonClient {
 export function ok<T>(result: { data?: T; error?: unknown; response: Response }): T {
   if (!result.response.ok) {
     const e = result.error;
-    throw new HubError(result.response.status, typeof e === "string" ? e : JSON.stringify(e ?? ""));
+    throw new HubError(result.response.status, typeof e === "string" ? e : JSON.stringify(e ?? ""), result.response.headers);
   }
   return result.data as T;
 }

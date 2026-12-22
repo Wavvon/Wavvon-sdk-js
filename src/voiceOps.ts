@@ -15,7 +15,7 @@ export interface VoicePins {
 }
 
 function check(res: { response: Response; error?: unknown }): void {
-  if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+  if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);
 }
 
 export async function raiseHand(client: WavvonClient, channelId: string): Promise<void> {

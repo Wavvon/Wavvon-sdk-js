@@ -191,7 +191,7 @@ export class Dms {
     const res = await this.client.rest.GET("/conversations/{conversation_id}", {
       params: { path: { conversation_id: id } },
     });
-    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);
     return res.data as Conversation;
   }
 
@@ -203,7 +203,7 @@ export class Dms {
         const res = await this.client.rest.GET("/conversations", {
           params: { query: { limit, cursor } as { limit?: number } },
         });
-        if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+        if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);
         return (res.data ?? []) as Conversation[];
       },
       (c) => c.id,
@@ -226,7 +226,7 @@ export class Dms {
         ...(via && { member_hubs: { [member]: via.hubUrl } }),
       },
     });
-    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);
     if (via) await this.devices.rememberPeer(member, via.hubUrl);
     return res.data as Conversation;
   }
@@ -328,9 +328,9 @@ export class Dms {
           fresh = true;
           continue;
         }
-        throw new HubError(409, body);
+        throw new HubError(409, body, res.response.headers);
       }
-      if (!res.response.ok) throw new HubError(res.response.status, String(res.error ?? ""));
+      if (!res.response.ok) throw new HubError(res.response.status, String(res.error ?? ""), res.response.headers);
       const m = JSON.parse(String(res.data)) as { id: string; created_at: number };
       // A ratchet cannot read its own output: keep what we sent.
       let stashed = true;
@@ -432,7 +432,7 @@ export class Dms {
         ...(signature && v2 ? { message_id: messageId, created_at: createdAt } : {}),
       } as never,
     });
-    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);
     const m = res.data as { id: string; created_at: number };
     return { id: m.id, createdAt: m.created_at, stashed: false, devices: 0 };
   }
@@ -523,7 +523,7 @@ export class Dms {
     const res = await this.client.rest.GET("/conversations/{conversation_id}/messages", {
       params: { path: { conversation_id: conv }, query: { limit: page.limit, cursor: page.cursor } },
     });
-    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""));
+    if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);
     return (res.data ?? []) as unknown as Row[];
   }
 

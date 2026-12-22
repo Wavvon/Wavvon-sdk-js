@@ -215,8 +215,8 @@ await step("4c revocation by the master only", async () => {
 await sleep(300);
 
 // 5. Recovery, as far as one hub and no day-long wait allow: a policy of two
-// phrases, a request from a "lost device" proving both, the master cancelling it.
-await step("5 recovery policy, request, proofs, master cancel", async () => {
+// phrases, a request from a "lost device" proving one, the master cancelling it.
+await step("5 recovery policy, request, a proof, master cancel", async () => {
   const phrases = [RecoveryPhrase.generate(), RecoveryPhrase.generate()];
   const { policy, accepted } = await publishRecoveryPolicy(
     keysA,
@@ -225,9 +225,11 @@ await step("5 recovery policy, request, proofs, master cancel", async () => {
   );
   must(accepted.length === 1, "the hub refused the policy");
   const attempt = await startRecovery(idA, [HUB], { ...http, deviceLabel: "smoke recovery" });
-  for (const p of phrases) await attempt.provePhrase(p, http);
+  // One proof of two: a request with every factor proven is locked, and the
+  // hub refuses its cancel by design.
+  await attempt.provePhrase(phrases[0], http);
   const view = await attempt.status(http);
-  must(view.proven_factor_ids.length === 2, `proven: ${JSON.stringify(view.proven_factor_ids)}`);
+  must(view.proven_factor_ids.length === 1, `proven: ${JSON.stringify(view.proven_factor_ids)}`);
   must(!view.vouch, "the hub vouched before the wait was over");
   const out = await cancelRecovery(keysA, attempt.requestHash, [HUB], http);
   must(out.accepted.length === 1, "the cancel was refused");
@@ -263,10 +265,19 @@ await step("6 prefs blob sync, any linked device", async () => {
 });
 await sleep(300);
 
-// 7. DMs
-const seedB = hex();
-const B = client({ seed: seedB });
-const pubB = identityFromSeed(seedB).publicKey;
+// 7. DMs. A DM goes between devices of controlled identities, each with a
+// home hub where its devices are published: B and C are made like A.
+async function peer(label) {
+  const keys = await IdentityKeys.create({ deviceLabel: label });
+  const c = client({ identity: keys });
+  await c.login();
+  const out = await publishHomeHubs(keys, [HUB], http);
+  must(out.accepted.length === 1, `${label}: home hub refused: ${out.failed.map((f) => f.error?.message)}`);
+  return { c, id: keys.identityId };
+}
+const peerB = await peer("smoke B");
+const B = peerB.c;
+const pubB = peerB.id;
 const pubA = idA;
 const dmsA = A.dms();
 const dmsB = B.dms();
@@ -299,9 +310,9 @@ await step("7c B replies, A reads", async () => {
 });
 await sleep(300);
 // The paired device shares A's account but has its own device key and sessions.
-const seedC = hex();
-const C = client({ seed: seedC });
-const pubC = identityFromSeed(seedC).publicKey;
+const peerC = await peer("smoke C");
+const C = peerC.c;
+const pubC = peerC.id;
 const dmsC = C.dms();
 let dmsD;
 let convDC;
@@ -351,7 +362,7 @@ await step("8 typed message / dm / dm_typing frames", async () => {
 
   const channels = ok(await A.rest.GET("/channels"));
   const ch = channels.find((c) => !c.is_category && (c.channel_type ?? "text") === "text");
-  must(ch, "no text channel");
+  must(ch, "no text channel: a fresh hub has none, and its owner makes one");
   stream.send({ type: "subscribe", channel_id: ch.id });
 
   const streamA = A.connect();

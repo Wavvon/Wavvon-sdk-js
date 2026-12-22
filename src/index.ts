@@ -392,6 +392,8 @@ export {
   type GuardianMessage,
   type DmPollMessage,
   type DmEventMessage,
+  type DmSticker,
+  DM_STICKER_MAX_BYTES,
   type DmSlot,
   type DrSession,
   type RatchetKey,

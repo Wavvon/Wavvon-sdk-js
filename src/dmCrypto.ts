@@ -11,7 +11,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import type { SubkeyCert } from "./auth.js";
 import type { ControlChain } from "./control.js";
-import { bytesToHex, concatBytes, hexToBytes, u32le, u64le, utf8, writeStr } from "./bytes.js";
+import { base64ToBytes, bytesToHex, concatBytes, hexToBytes, u32le, u64le, utf8, writeStr } from "./bytes.js";
 import { DmError } from "./errors.js";
 import type { components } from "./generated/schema.js";
 import type { GuardianAcceptance } from "./recoveryWire.js";
@@ -57,6 +57,21 @@ export type DmEventMessage =
     }
   | { type: "rsvp"; event_id: string; status: "going" | "maybe" | "not_going" };
 
+/** A sticker sealed with its bytes, so a reader needs no hub to show it, and
+ *  its origin, so they can save it (wire-format.md, "DM plaintext"). */
+export interface DmSticker {
+  name: string;
+  mime: string;
+  data_b64: string;
+  /** Lowercase hex SHA-256 of the decoded bytes; checked on decode. */
+  sha256: string;
+  origin_hub_url: string;
+  origin_hub_name: string;
+}
+
+/** The largest sticker any hub accepts (`stickers_max_file_bytes`). */
+export const DM_STICKER_MAX_BYTES = 4 * 1024 * 1024;
+
 /** What a DM carries inside its ciphertext (attachments ride inside, never beside). */
 export interface DmPlaintext {
   content: string;
@@ -67,6 +82,8 @@ export interface DmPlaintext {
   poll?: DmPollMessage;
   /** An event or an answer to one; `content` still reads as a sentence. */
   event?: DmEventMessage;
+  /** A sticker; `content` still reads as a sentence. */
+  sticker?: DmSticker;
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -133,12 +150,32 @@ function eventOf(v: unknown): DmEventMessage | undefined {
   return undefined;
 }
 
+function stickerOf(v: unknown): DmSticker | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const g = v as Record<string, unknown>;
+  const fields = ["name", "mime", "data_b64", "sha256", "origin_hub_url", "origin_hub_name"] as const;
+  if (!fields.every((f) => typeof g[f] === "string")) return undefined;
+  const s = g as unknown as DmSticker;
+  if (!s.mime.startsWith("image/") || !HEX64.test(s.sha256) || !/^https?:\/\//.test(s.origin_hub_url)) return undefined;
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(s.data_b64);
+  } catch {
+    return undefined;
+  }
+  if (bytes.length === 0 || bytes.length > DM_STICKER_MAX_BYTES) return undefined;
+  // A hash that does not match the bytes: the message reads as its content.
+  if (bytesToHex(sha256(bytes)) !== s.sha256) return undefined;
+  return { name: s.name, mime: s.mime, data_b64: s.data_b64, sha256: s.sha256, origin_hub_url: s.origin_hub_url, origin_hub_name: s.origin_hub_name };
+}
+
 export function encodeDmPlaintext(p: DmPlaintext): Uint8Array {
   const body: DmPlaintext = { content: p.content };
   if (p.attachments?.length) body.attachments = p.attachments;
   if (p.guardian) body.guardian = p.guardian;
   if (p.poll) body.poll = p.poll;
   if (p.event) body.event = p.event;
+  if (p.sticker) body.sticker = p.sticker;
   return utf8(JSON.stringify(body));
 }
 
@@ -157,6 +194,8 @@ export function decodeDmPlaintext(bytes: Uint8Array): DmPlaintext {
   if (poll) out.poll = poll;
   const event = eventOf(json.event);
   if (event) out.event = event;
+  const sticker = stickerOf(json.sticker);
+  if (sticker) out.sticker = sticker;
   return out;
 }
 

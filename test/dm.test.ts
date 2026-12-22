@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   DeviceDetachedError,
   DmError,
@@ -347,6 +349,22 @@ describe("Dms (envelope v3)", () => {
     expect(odd({ event: { type: "rsvp", event_id: "e1", status: "forse" } })).toEqual({ content: "x" });
     expect(odd({ event: { type: "event", id: "e1", title: "t" } })).toEqual({ content: "x" });
     expect(odd({ poll: { type: "something_new" } })).toEqual({ content: "x" });
+  });
+
+  it("carries a sticker with its bytes, and drops one whose hash or shape is wrong", async () => {
+    const { alice } = await setup();
+    const bytes = new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4]);
+    const sticker = {
+      name: "wave", mime: "image/webp", data_b64: btoa(String.fromCharCode(...bytes)),
+      sha256: bytesToHex(sha256(bytes)), origin_hub_url: "https://hub.example", origin_hub_name: "Hub",
+    };
+    await alice.dms.send("c1", { content: "Sticker: wave", sticker });
+    expect((await alice.dms.messages("c1"))[0]!.content?.sticker).toEqual(sticker);
+    const odd = (body: object) => decodeDmPlaintext(new TextEncoder().encode(JSON.stringify({ content: "x", ...body })));
+    expect(odd({ sticker: { ...sticker, sha256: "0".repeat(64) } })).toEqual({ content: "x" });
+    expect(odd({ sticker: { ...sticker, mime: "text/html" } })).toEqual({ content: "x" });
+    expect(odd({ sticker: { ...sticker, origin_hub_url: "javascript:alert(1)" } })).toEqual({ content: "x" });
+    expect(odd({ sticker: { ...sticker, origin_hub_name: undefined } })).toEqual({ content: "x" });
   });
 
   it("reads its own sent messages from the stash, and says when this device has no copy", async () => {

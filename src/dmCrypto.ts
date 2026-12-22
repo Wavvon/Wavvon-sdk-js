@@ -28,12 +28,45 @@ export type GuardianMessage =
   | { type: "acceptance"; acceptance: GuardianAcceptance }
   | { type: "decline"; identity_id: string };
 
+/**
+ * A poll or a vote, riding in a DM (wire-format.md, "DM plaintext"). The hub
+ * cannot read a DM, so the tally is the reader's: a person's latest vote
+ * counts, by the envelope's sender.
+ */
+export type DmPollMessage =
+  | {
+      type: "poll";
+      id: string;
+      question: string;
+      options: { id: string; text: string }[];
+      max_choices: number;
+      ends_at?: number;
+    }
+  | { type: "vote"; poll_id: string; option_ids: string[] };
+
+/** An event or an answer to one, riding in a DM like a poll. */
+export type DmEventMessage =
+  | {
+      type: "event";
+      id: string;
+      title: string;
+      starts_at: number;
+      description?: string;
+      ends_at?: number;
+      location?: string;
+    }
+  | { type: "rsvp"; event_id: string; status: "going" | "maybe" | "not_going" };
+
 /** What a DM carries inside its ciphertext (attachments ride inside, never beside). */
 export interface DmPlaintext {
   content: string;
   attachments?: Attachment[];
   /** Only on a guardian invitation or its answer; `content` still reads as a sentence. */
   guardian?: GuardianMessage;
+  /** A poll or a vote; `content` still reads as a sentence. */
+  poll?: DmPollMessage;
+  /** An event or an answer to one; `content` still reads as a sentence. */
+  event?: DmEventMessage;
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -50,10 +83,62 @@ function guardianOf(v: unknown): GuardianMessage | undefined {
   return undefined;
 }
 
+const isId = (v: unknown): v is string => typeof v === "string" && v.length >= 1 && v.length <= 64;
+const isTime = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
+const isText = (v: unknown): v is string => typeof v === "string";
+
+function pollOf(v: unknown): DmPollMessage | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const g = v as Record<string, unknown>;
+  if (g.type === "poll") {
+    if (!isId(g.id) || !isText(g.question) || !Array.isArray(g.options)) return undefined;
+    const options = g.options.map((o) => o as Record<string, unknown>);
+    if (options.length < 2 || !options.every((o) => o && isId(o.id) && isText(o.text))) return undefined;
+    if (new Set(options.map((o) => o.id)).size !== options.length) return undefined;
+    if (!isTime(g.max_choices) || g.max_choices < 1) return undefined;
+    if (g.ends_at !== undefined && !isTime(g.ends_at)) return undefined;
+    const out: DmPollMessage = {
+      type: "poll",
+      id: g.id,
+      question: g.question,
+      options: options.map((o) => ({ id: o.id as string, text: o.text as string })),
+      max_choices: g.max_choices,
+    };
+    if (g.ends_at !== undefined) out.ends_at = g.ends_at as number;
+    return out;
+  }
+  if (g.type === "vote" && isId(g.poll_id) && Array.isArray(g.option_ids) && g.option_ids.every(isId)) {
+    return { type: "vote", poll_id: g.poll_id, option_ids: g.option_ids as string[] };
+  }
+  return undefined;
+}
+
+function eventOf(v: unknown): DmEventMessage | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const g = v as Record<string, unknown>;
+  if (g.type === "event") {
+    if (!isId(g.id) || !isText(g.title) || !isTime(g.starts_at)) return undefined;
+    if (g.description !== undefined && !isText(g.description)) return undefined;
+    if (g.ends_at !== undefined && !isTime(g.ends_at)) return undefined;
+    if (g.location !== undefined && !isText(g.location)) return undefined;
+    const out: DmEventMessage = { type: "event", id: g.id, title: g.title, starts_at: g.starts_at };
+    if (g.description !== undefined) out.description = g.description as string;
+    if (g.ends_at !== undefined) out.ends_at = g.ends_at as number;
+    if (g.location !== undefined) out.location = g.location as string;
+    return out;
+  }
+  if (g.type === "rsvp" && isId(g.event_id) && (g.status === "going" || g.status === "maybe" || g.status === "not_going")) {
+    return { type: "rsvp", event_id: g.event_id, status: g.status };
+  }
+  return undefined;
+}
+
 export function encodeDmPlaintext(p: DmPlaintext): Uint8Array {
   const body: DmPlaintext = { content: p.content };
   if (p.attachments?.length) body.attachments = p.attachments;
   if (p.guardian) body.guardian = p.guardian;
+  if (p.poll) body.poll = p.poll;
+  if (p.event) body.event = p.event;
   return utf8(JSON.stringify(body));
 }
 
@@ -68,6 +153,10 @@ export function decodeDmPlaintext(bytes: Uint8Array): DmPlaintext {
   if (Array.isArray(json.attachments) && json.attachments.length) out.attachments = json.attachments;
   const guardian = guardianOf(json.guardian);
   if (guardian) out.guardian = guardian;
+  const poll = pollOf(json.poll);
+  if (poll) out.poll = poll;
+  const event = eventOf(json.event);
+  if (event) out.event = event;
   return out;
 }
 

@@ -325,6 +325,30 @@ describe("Dms (envelope v3)", () => {
     expect(odd).toEqual({ content: "x" });
   });
 
+  it("carries a poll, a vote, an event and an answer, and drops one that does not have the shape", async () => {
+    const { alice, bob } = await setup();
+    const poll = { type: "poll" as const, id: "p1", question: "Sabato?", options: [{ id: "0", text: "Sì" }, { id: "1", text: "No" }], max_choices: 1 };
+    await alice.dms.send("c1", { content: "Poll: Sabato?", poll });
+    await bob.dms.send("c1", { content: "Voted", poll: { type: "vote", poll_id: "p1", option_ids: ["0"] } });
+    const event = { type: "event" as const, id: "e1", title: "Cena", starts_at: 4_000_000_000, location: "Da Mario" };
+    await alice.dms.send("c1", { content: "Event: Cena", event });
+    await bob.dms.send("c1", { content: "Going", event: { type: "rsvp", event_id: "e1", status: "going" } });
+    const seen = await alice.dms.messages("c1");
+    expect(seen.map((m) => m.content?.poll ?? m.content?.event)).toEqual([
+      poll,
+      { type: "vote", poll_id: "p1", option_ids: ["0"] },
+      event,
+      { type: "rsvp", event_id: "e1", status: "going" },
+    ]);
+    const odd = (body: object) => decodeDmPlaintext(new TextEncoder().encode(JSON.stringify({ content: "x", ...body })));
+    expect(odd({ poll: { ...poll, options: [{ id: "0", text: "solo" }] } })).toEqual({ content: "x" });
+    expect(odd({ poll: { ...poll, options: [{ id: "0", text: "a" }, { id: "0", text: "b" }] } })).toEqual({ content: "x" });
+    expect(odd({ poll: { ...poll, max_choices: 0 } })).toEqual({ content: "x" });
+    expect(odd({ event: { type: "rsvp", event_id: "e1", status: "forse" } })).toEqual({ content: "x" });
+    expect(odd({ event: { type: "event", id: "e1", title: "t" } })).toEqual({ content: "x" });
+    expect(odd({ poll: { type: "something_new" } })).toEqual({ content: "x" });
+  });
+
   it("reads its own sent messages from the stash, and says when this device has no copy", async () => {
     const { alice, A } = await setup();
     await alice.dms.send("c1", { content: "mine" });

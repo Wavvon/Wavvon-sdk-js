@@ -389,6 +389,8 @@ export {
   type DmEnvelopeV3,
   type DmPlaintext,
   type GuardianMessage,
+  type DmPollMessage,
+  type DmEventMessage,
   type DmSlot,
   type DrSession,
   type RatchetKey,

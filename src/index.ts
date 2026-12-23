@@ -140,6 +140,7 @@ export {
   guardianAcceptanceSigningBytes,
   guardianApprovalSigningBytes,
   phraseProofSigningBytes,
+  totpCodeSigningBytes,
   proofFactorId,
   recoveryCancelSigningBytes,
   recoveryEvidenceHash,

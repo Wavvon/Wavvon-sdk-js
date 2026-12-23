@@ -435,6 +435,11 @@ export function phraseProofSigningBytes(requestHash: string, factorId: string): 
   return concatBytes(utf8("wavvon/recovery-phrase-proof/v1\0"), writeStr(requestHash), writeStr(factorId));
 }
 
+/** What the request's new controller key signs with an authenticator code: only the device that opened the request can spend its tries. */
+export function totpCodeSigningBytes(requestHash: string, factorId: string, code: string): Uint8Array {
+  return concatBytes(utf8("wavvon/recovery-totp-code/v1\0"), writeStr(requestHash), writeStr(factorId), writeStr(code));
+}
+
 /** One proof of one factor, tagged by `kind`. */
 export type FactorProof =
   | { kind: "phrase"; factor_id: string; signature: string }

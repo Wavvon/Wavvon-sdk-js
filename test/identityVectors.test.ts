@@ -26,6 +26,7 @@ import {
   pairingClaimSigningBytes,
   pairingOfferSigningBytes,
   phraseProofSigningBytes,
+  totpCodeSigningBytes,
   publicKeyOfSeed,
   recoveryCancelSigningBytes,
   recoveryEvidenceHash,
@@ -264,6 +265,14 @@ describe.runIf(vectorsPresent)("identity control vectors (wire-vectors.json)", (
     expect(bytesToHex(recoveryVouchSigningBytes(vouch))).toBe(v.signing_bytes);
     expect(verifyRecoveryVouch(vouch)).toBe(true);
     expect(verifyRecoveryVouch({ ...vouch, factor_ids: ["f-phrase"] })).toBe(false);
+  });
+
+  it("recovery_totp_code: signed by the new controller", () => {
+    const v = vector("recovery_totp_code");
+    const i = v.inputs;
+    const bytes = totpCodeSigningBytes(vector(i.request_hash_of).request_hash, i.factor_id, i.code);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    expect(bytesToHex(seedSigner(i.signer_seed).sign(bytes))).toBe(v.signature);
   });
 
   it("recovery_cancel: only the head's controller", async () => {

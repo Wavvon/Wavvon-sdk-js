@@ -46,6 +46,7 @@ import {
   type RecoveryPolicy,
   type RecoveryRequest,
   type RecoveryVouch,
+  totpCodeSigningBytes,
 } from "./recoveryWire.js";
 import { parsePasskeyDatum, type PasskeyCredential } from "./webauthn.js";
 
@@ -209,10 +210,12 @@ export async function submitRecoveryTotpCode(
   requestId: string,
   factorId: string,
   code: string,
+  /** Hex, by the request's new controller key over `totpCodeSigningBytes`. */
+  signature: string,
   opts?: HubCallOptions,
 ): Promise<RecoveryRequestView> {
   return (
-    await hubCall(hub, `/identity/${identityId}/recovery/requests/${encodeURIComponent(requestId)}/totp`, { method: "POST", body: { factor_id: factorId, code } }, opts)
+    await hubCall(hub, `/identity/${identityId}/recovery/requests/${encodeURIComponent(requestId)}/totp`, { method: "POST", body: { factor_id: factorId, code, signature } }, opts)
   ).json() as Promise<RecoveryRequestView>;
 }
 
@@ -284,6 +287,8 @@ export interface RecoveryAttemptState {
   policy: RecoveryPolicy;
   /** The policy was already replaced when the request was opened. */
   earlier?: boolean;
+  /** The hubs the identity was read from, to look for its other policies. */
+  read_from?: string[];
   controller_seed_hex: string;
   subkey_seed_hex: string;
   device_label: string;
@@ -292,13 +297,8 @@ export interface RecoveryAttemptState {
 export interface StartRecoveryOptions extends HubCallOptions {
   /** The home hub to run the request at. Default: the first home hub of the policy that takes it. */
   runningHub?: string;
-  /**
-   * Which policy to recover under: the first, the live one before the earlier
-   * ones, with a guardian this accepts. Without it, the first there is. Give
-   * it what the user has in hand, such as
-   * `(f) => f.public_data[0] === phrase.publicKey`.
-   */
-  guardian?: (factor: Factor) => boolean;
+  /** The policy to recover under, one of `recoveryPolicies`. Default: the first of them. */
+  from?: RecoveryStart;
   /** Any hub that knows the identity, to read the chain, home hubs and policy from. Default: the policy's own. */
   via?: string;
   deviceLabel?: string;
@@ -316,11 +316,8 @@ export interface StartRecoveryOptions extends HubCallOptions {
  */
 export async function startRecovery(identityId: string, hubs: readonly string[], opts: StartRecoveryOptions = {}): Promise<RecoveryAttempt> {
   const where = [...(opts.via ? [opts.via] : []), ...hubs].map(trim);
-  const starts = await recoveryPolicies(identityId, where, opts);
-  if (!starts.length) throw new WavvonError("this identity has no recovery policy");
-  const guardian = opts.guardian;
-  const start = guardian ? starts.find((s) => s.policy.factors.some(guardian)) : starts[0];
-  if (!start) throw new WavvonError("no recovery policy of this identity has that guardian");
+  const start = opts.from ?? (await recoveryPolicies(identityId, where, opts))[0];
+  if (!start) throw new WavvonError("this identity has no recovery policy");
   const { chain, policy, homeHubs: list } = start;
   const controllerSeed = random32();
   const subkeySeed = random32();
@@ -365,6 +362,7 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
       home_hub_urls: policy.home_hubs.map((h) => trim(h.url)),
       policy,
       ...(start.until !== undefined && { earlier: true }),
+      read_from: where,
       controller_seed_hex: bytesToHex(controllerSeed),
       subkey_seed_hex: bytesToHex(subkeySeed),
       device_label: label,
@@ -428,7 +426,9 @@ export class RecoveryAttempt {
 
   /** Proves an authenticator-app factor with a current code. */
   proveTotp(factorId: string, code: string, opts?: HubCallOptions): Promise<RecoveryRequestView> {
-    return submitRecoveryTotpCode(this.state.running_hub_url, this.identityId, this.requestId, factorId, code, opts);
+    const signed = totpCodeSigningBytes(this.requestHash, factorId, code.trim());
+    const signature = bytesToHex(seedSigner(this.state.controller_seed_hex).sign(signed));
+    return submitRecoveryTotpCode(this.state.running_hub_url, this.identityId, this.requestId, factorId, code.trim(), signature, opts);
   }
 
   /**

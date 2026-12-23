@@ -48,7 +48,6 @@ import {
   type ControlRecord,
   type ControllerCandidate,
   type EarlierRecoveryPolicy,
-  type Factor,
   type FactorProof,
   type HomeHubList,
   type RecoveryCancel,
@@ -400,11 +399,10 @@ describe("recovery by guardians", () => {
       [2, 2, false],
       [1, 1, true],
     ]);
-    const has = (p: RecoveryPhrase) => (f: Factor) => f.public_data[0] === p.publicKey;
-    await expect(startRecovery(keys.identityId, [HUB_A], { ...http, guardian: has(RecoveryPhrase.generate()) })).rejects.toThrow(/has that guardian/);
-    expect((await startRecovery(keys.identityId, [HUB_A], { ...http, guardian: has(later[0]!) })).state.request.based_on_seq).toBe(2);
+    const under = async (p: RecoveryPhrase) => (await recoveryPolicies(keys.identityId, [HUB_A], http)).find((s) => s.policy.factors.some((f) => f.public_data[0] === p.publicKey));
+    expect((await startRecovery(keys.identityId, [HUB_A], { ...http, from: await under(later[0]!) })).state.request.based_on_seq).toBe(2);
 
-    const attempt = await startRecovery(keys.identityId, [HUB_A], { ...http, guardian: has(phrases[0]!), now: 1_000 });
+    const attempt = await startRecovery(keys.identityId, [HUB_A], { ...http, from: await under(phrases[0]!), now: 1_000 });
     expect(attempt.state.request).toMatchObject({ based_on_seq: 1, policy_hash: recoveryPolicyHash(policy) });
     expect(attempt.guardiansNeeded).toBe(policy.factors.length);
     for (const p of phrases) await attempt.provePhrase(p, http);

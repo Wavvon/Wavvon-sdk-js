@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { DirectoryError, buildClientListing, buildIdentityListing, identityFromSeed, publishListing, unpublishClientListing, unpublishListing } from "../src/index.js";
+import { DirectoryError, IdentityKeys, NotMasterError, buildClientListing, buildIdentityListing, generateSubkeySeed, identityFromSeed, publicKeyOfSeed, publishListing, unpublishClientListing, unpublishListing } from "../src/index.js";
 
 const id = identityFromSeed("11".repeat(32));
 const fromB64url = (s: string) => Uint8Array.from(Buffer.from(s, "base64url"));
@@ -95,5 +95,44 @@ describe("client listing", () => {
     expect(await unpublishClientListing(id, doc, { directory: "https://d", fetch })).toBe(true);
     const hash = createHash("sha256").update(buildClientListing(doc, id.publicKey)).digest("hex");
     expect(calls[1]!.url).toBe(`https://d/api/clients/${hash}`);
+  });
+});
+
+describe("a controlled identity's listing", () => {
+  const listing = { name: "Ada", kind: "person" as const, contact: { home_hub: "https://h" }, listedAt: 3 };
+
+  it("is filed under the identity id, carries the chain and is signed by the controller", async () => {
+    const keys = await IdentityKeys.create();
+    const { calls, fetch } = fakeFetch([Response.json({ ok: true }, { status: 201 })]);
+    const url = await publishListing(keys, listing, { directory: "https://d.example", fetch });
+    expect(url).toBe(`https://d.example/identities/${keys.identityId}`);
+    const { payload, sig } = JSON.parse(calls[0]!.init.body as string);
+    const doc = JSON.parse(payload);
+    expect(doc.pubkey).toBe(`ed25519:${keys.identityId}`);
+    expect(doc.control).toEqual([...keys.controlChain]);
+    const controller = keys.chain.headController;
+    expect(ed25519.verify(fromB64url(sig), new TextEncoder().encode(payload), Buffer.from(controller, "hex"))).toBe(true);
+    expect(controller).not.toBe(keys.publicKey);
+  });
+
+  it("is refused on a linked device, which has no controller key", async () => {
+    const master = await IdentityKeys.create();
+    const seed = generateSubkeySeed();
+    const cert = master.issueCert(publicKeyOfSeed(seed), "phone", { issuedAt: 1 });
+    const phone = await IdentityKeys.fromPairing({ subkeySeed: seed, cert, control: master.controlChain, deviceLabel: "phone" });
+    const { calls, fetch } = fakeFetch([]);
+    await expect(publishListing(phone, listing, { directory: "https://d.example", fetch })).rejects.toThrow(NotMasterError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("is removed with the controller's signature and the chain in x-wavvon-control", async () => {
+    const keys = await IdentityKeys.create();
+    const { calls, fetch } = fakeFetch([Response.json({ listed_at: 3 }), Response.json({ ok: true })]);
+    expect(await unpublishListing(keys, { directory: "https://d.example", fetch })).toBe(true);
+    expect(calls[1]!.url).toBe(`https://d.example/api/identities/${keys.identityId}`);
+    const headers = calls[1]!.init.headers as Record<string, string>;
+    expect(JSON.parse(Buffer.from(headers["x-wavvon-control"]!, "base64url").toString())).toEqual([...keys.controlChain]);
+    const message = new TextEncoder().encode(`wavvon-directory/delete/v1:identity:${keys.identityId}:3`);
+    expect(ed25519.verify(fromB64url(headers["x-wavvon-signature"]!), message, Buffer.from(keys.chain.headController, "hex"))).toBe(true);
   });
 });

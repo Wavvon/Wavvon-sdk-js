@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { Identity } from "./auth.js";
+import type { ControlRecord, Signer } from "./control.js";
 import { bytesToHex, utf8 } from "./bytes.js";
 import { WavvonError } from "./errors.js";
 import { fetchWithRetry, type RetryOptions } from "./retry.js";
@@ -58,7 +59,7 @@ function checkContact(contact: unknown): void {
  * normalisation match the Wavvon clients' builder, so the same listing is the
  * same bytes whichever of them published it.
  */
-export function buildIdentityListing(listing: IdentityListing, publicKeyHex: string): string {
+export function buildIdentityListing(listing: IdentityListing, publicKeyHex: string, control?: readonly ControlRecord[]): string {
   checkContact(listing.contact);
   const contact = listing.contact.home_hub !== undefined
     ? { home_hub: listing.contact.home_hub.replace(/\/+$/, "") }
@@ -76,7 +77,24 @@ export function buildIdentityListing(listing: IdentityListing, publicKeyHex: str
     contact,
     app: listing.app,
     listed_at: listing.listedAt ?? Math.floor(Date.now() / 1000),
+    control: control?.length ? control : undefined,
   });
+}
+
+/**
+ * Who signs an identity listing and under which key it is filed
+ * (invite-directory.md §1). A controlled identity files under its id and signs
+ * with the controller at the head of its chain, which only the master device
+ * holds; anything else signs with its own key.
+ */
+export function listingSigner(identity: Identity): { key: string; signer: Signer; control?: readonly ControlRecord[] } {
+  const chain = identity.controlChain;
+  if (!chain?.length) return { key: identity.publicKey, signer: identity };
+  const keys = identity as Identity & { controller?: (what?: string) => Signer };
+  if (typeof keys.controller !== "function") {
+    throw new WavvonError("a controlled identity's listing is signed by its controller key: publish it from the master device's IdentityKeys");
+  }
+  return { key: chain[0]!.identity_id, signer: keys.controller("publish a directory listing"), control: chain };
 }
 
 /** What a removal signs: it names the `listed_at` (or timestamp) of the listing it removes. */
@@ -85,9 +103,13 @@ export function directoryDeleteMessage(kind: "identity" | "client", id: string, 
 }
 
 /** Ed25519 over the UTF-8 bytes, base64url without padding, as the directory reads it. */
-export function signDirectoryMessage(identity: Identity, message: string): string {
+export function signDirectoryMessage(identity: Signer, message: string): string {
+  return base64url(identity.sign(utf8(message)));
+}
+
+function base64url(bytes: Uint8Array): string {
   let bin = "";
-  for (const b of identity.sign(utf8(message))) bin += String.fromCharCode(b);
+  for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
@@ -111,7 +133,7 @@ async function send(url: string, init: RequestInit, o: DirectoryOptions): Promis
 export async function postSignedListing(
   path: "identities" | "clients",
   payload: string,
-  identity: Identity,
+  identity: Signer,
   o: DirectoryOptions,
 ): Promise<Record<string, unknown>> {
   const res = await send(`${base(o)}/api/${path}`, {
@@ -130,8 +152,9 @@ export async function postSignedListing(
 export async function deleteSignedListing(
   path: "identities" | "clients",
   id: string,
-  identity: Identity,
+  identity: Signer,
   o: DirectoryOptions,
+  control?: readonly ControlRecord[],
 ): Promise<boolean> {
   const url = `${base(o)}/api/${path}/${id}`;
   const current = await send(url, {}, o);
@@ -139,22 +162,28 @@ export async function deleteSignedListing(
   const { listed_at } = (await current.json()) as { listed_at: string | number };
   const kind = path === "identities" ? "identity" : "client";
   const sig = signDirectoryMessage(identity, directoryDeleteMessage(kind, id, listed_at));
-  const res = await send(url, { method: "DELETE", headers: { "x-wavvon-signature": sig } }, o);
+  const headers: Record<string, string> = { "x-wavvon-signature": sig };
+  // The chain the controller signs under, which may be newer than the listing's.
+  if (control?.length) headers["x-wavvon-control"] = base64url(utf8(JSON.stringify(control)));
+  const res = await send(url, { method: "DELETE", headers }, o);
   return res.status !== 404;
 }
 
 /**
  * Publishes (or replaces) this identity's listing in the directory's invite
- * directory, signed with `identity`. Returns the listing's page URL.
+ * directory, signed as `listingSigner` says. Returns the listing's page URL.
+ * On a linked device of a controlled identity it throws `NotMasterError`.
  */
 export async function publishListing(identity: Identity, listing: IdentityListing, o: DirectoryOptions): Promise<string> {
-  await postSignedListing("identities", buildIdentityListing(listing, identity.publicKey), identity, o);
-  return `${base(o)}/identities/${identity.publicKey}`;
+  const { key, signer, control } = listingSigner(identity);
+  await postSignedListing("identities", buildIdentityListing(listing, key, control), signer, o);
+  return `${base(o)}/identities/${key}`;
 }
 
 /** Removes this identity's listing. Returns false if there was none. */
 export function unpublishListing(identity: Identity, o: DirectoryOptions): Promise<boolean> {
-  return deleteSignedListing("identities", identity.publicKey, identity, o);
+  const { key, signer, control } = listingSigner(identity);
+  return deleteSignedListing("identities", key, signer, o, control);
 }
 
 /**

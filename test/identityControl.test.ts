@@ -9,9 +9,12 @@ import {
   RecoveryPhrase,
   RecoveryPolicyError,
   acceptGuardianRole,
+  anchorRecoveryPolicy,
   approveAsFriend,
   buildRecoveryRecord,
+  buildTransferRecord,
   cancelRecovery,
+  checkPin,
   compareChains,
   controlRecordHash,
   controllerCandidates,
@@ -20,12 +23,16 @@ import {
   generateSubkeySeed,
   homeHubListHash,
   offerToBecomeMaster,
+  pinOf,
+  preferredChain,
   publicKeyOfSeed,
   publishHomeHubs,
   publishRecoveryPolicy,
   putRecoveryPolicy,
   getRecoveryPolicy,
+  readControlChain,
   recoveryEvidenceHash,
+  recoveryPolicies,
   recoveryPolicyHash,
   recoveryPolicyWarnings,
   recoveryRequestHash,
@@ -37,8 +44,10 @@ import {
   transferControl,
   validateRecoveryPolicy,
   verifyControlChain,
+  type ControlChain,
   type ControlRecord,
   type ControllerCandidate,
+  type EarlierRecoveryPolicy,
   type FactorProof,
   type HomeHubList,
   type RecoveryCancel,
@@ -214,6 +223,7 @@ function recoveryHubs() {
   const chain: ControlRecord[] = [];
   let list: HomeHubList | undefined;
   let policy: RecoveryPolicy | undefined;
+  const earlier: EarlierRecoveryPolicy[] = [];
   const requests = new Map<string, { request: RecoveryRequest; proofs: FactorProof[]; state: string; vouch?: RecoveryVouch }>();
   const cancels: RecoveryCancel[] = [];
   const keyOf = (host: string) => (host === HUB_A ? hubA : hubB);
@@ -238,14 +248,20 @@ function recoveryHubs() {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (path === "/info") return Response.json({ public_key: keyOf(host).publicKey });
     if (path.endsWith("/control") && method === "GET") return chain.length ? Response.json(chain) : new Response("none", { status: 404 });
+    if (path.endsWith("/devices") || path.endsWith("/revocations")) return Response.json([]);
+    if (path.endsWith("/recovery/earlier")) return Response.json(earlier);
     if (path.endsWith("/control")) {
       const recs = body as ControlRecord[];
       // The two hubs share one chain: a record the other hub already took is a no-op.
       const next = [...chain.slice(0, recs[0]!.sequence), ...recs];
       if (next.length <= chain.length && next.every((r, i) => controlRecordHash(r) === controlRecordHash(chain[i]!)))
         return Response.json({ sequence: chain.length - 1, head_hash: controlRecordHash(chain.at(-1)!), outcome: "unchanged" });
-      await verifyControlChain(next[0]!.identity_id, next);
-      if (next.length > chain.length) chain.splice(0, chain.length, ...next);
+      const sent = await verifyControlChain(next[0]!.identity_id, next);
+      const held = chain.length ? await verifyControlChain(sent.identityId, chain) : sent;
+      if (preferredChain(held, sent) === sent) {
+        if (policy && list && chain.length && held.anchorsPolicy(recoveryPolicyHash(policy))) earlier.unshift({ based_on_seq: held.sequence, policy, home_hubs: list, until: 2_000_000_000 });
+        chain.splice(0, chain.length, ...next);
+      }
       return Response.json({ sequence: chain.length - 1, head_hash: controlRecordHash(chain.at(-1)!), outcome: "advanced" });
     }
     if (path.endsWith("/designation") && method === "GET") return list ? Response.json(list) : new Response("none", { status: 404 });
@@ -255,6 +271,7 @@ function recoveryHubs() {
     }
     if (path.endsWith("/recovery-policy") && method === "GET") return policy ? Response.json(policy) : new Response("none", { status: 404 });
     if (path.endsWith("/recovery-policy")) {
+      if (!chain.at(-1)?.carried_records?.includes(recoveryPolicyHash(body))) return new Response("not carried", { status: 422 });
       policy = body;
       return new Response(null, { status: 200 });
     }
@@ -312,8 +329,90 @@ describe("recovery by guardians", () => {
     const hubs = recoveryHubs();
     const { keys, policy } = await guardedIdentity(hubs);
     const next = keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    const before = keys.toJSON();
+    await expect(putRecoveryPolicy(HUB_A, next, { fetch: hubs.fetchImpl, retry: fast })).rejects.toMatchObject({ status: 422 });
+    const saved: string[] = [];
+    keys.onChange((k) => saved.push(k.toJSON().candidate_seed_hex ?? ""));
+    const { change } = await anchorRecoveryPolicy(keys, next, [HUB_A], { fetch: hubs.fetchImpl, retry: fast });
+    // Same device, new controller key, written down before it was sent.
+    expect(change).toMatchObject({ transfer: true });
+    expect(change.becameMaster).toBeUndefined();
+    expect(keys.isMaster).toBe(true);
+    expect(keys.toJSON().controller_seed_hex).toBe(saved[0]);
+    expect(keys.toJSON().controller_seed_hex).not.toBe(before.controller_seed_hex);
+    expect(keys.chain.masterSubkey).toBe(keys.publicKey);
+    expect(keys.chain.verifyCert(keys.subkeyCert)).toBe(true);
     await putRecoveryPolicy(HUB_A, next, { fetch: hubs.fetchImpl, retry: fast });
     expect(await getRecoveryPolicy(HUB_A, keys.identityId, { fetch: hubs.fetchImpl, retry: fast })).toEqual(next);
+  });
+
+  it("two copies of one key file both stay the master when either saves the guardians", async () => {
+    const hubs = recoveryHubs();
+    const http = { fetch: hubs.fetchImpl, retry: fast };
+    const { keys, policy } = await guardedIdentity(hubs);
+    let file = keys.toJSON();
+    const other = await IdentityKeys.load(file);
+    for (const copy of [keys, other]) {
+      copy.onChange(async (k) => {
+        await Promise.resolve();
+        file = k.toJSON();
+      });
+      copy.shareStored(async () => file);
+    }
+    const next = keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    await anchorRecoveryPolicy(keys, next, [HUB_A], http);
+    const change = await other.adoptChain(hubs.chain);
+    expect(change.lostMaster).toBeUndefined();
+    expect(other.isMaster).toBe(true);
+    await other.saved();
+    expect(file.controller_seed_hex).toBe(keys.toJSON().controller_seed_hex);
+    // Without the shared file the same news takes the role away.
+    const alone = await IdentityKeys.load({ ...file, control: file.control.slice(0, 1), controller_seed_hex: undefined });
+    expect((await alone.adoptChain(hubs.chain)).becameMaster).toBeUndefined();
+    expect(alone.isMaster).toBe(false);
+  });
+
+  it("nothing is sent when the new key could not be saved", async () => {
+    const hubs = recoveryHubs();
+    const { keys, policy } = await guardedIdentity(hubs);
+    const length = hubs.chain.length;
+    keys.onChange(() => Promise.reject(new Error("disk full")));
+    const next = keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    await expect(anchorRecoveryPolicy(keys, next, [HUB_A], { fetch: hubs.fetchImpl, retry: fast })).rejects.toThrow("disk full");
+    expect(hubs.chain.length).toBe(length);
+  });
+
+  it("a second try after a lost answer keeps the master role", async () => {
+    const hubs = recoveryHubs();
+    const { keys, policy } = await guardedIdentity(hubs);
+    let lose = true;
+    const flaky = (async (url: string, init?: RequestInit) => {
+      const res = await hubs.fetchImpl(url, init);
+      if (lose && init?.method === "POST" && String(url).endsWith("/control")) throw new TypeError("connection reset");
+      return res;
+    }) as typeof fetch;
+    const opts = { fetch: flaky, retry: fast };
+    const sign = () => keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    const length = hubs.chain.length;
+    await expect(anchorRecoveryPolicy(keys, sign(), [HUB_A], opts)).rejects.toThrow();
+    expect(hubs.chain.length).toBe(length + 1);
+    lose = false;
+    await expect(anchorRecoveryPolicy(keys, sign(), [HUB_A], opts)).rejects.toThrow(/sign the policy again/);
+    expect(keys.isMaster).toBe(true);
+    await anchorRecoveryPolicy(keys, sign(), [HUB_A], opts);
+    expect(keys.isMaster).toBe(true);
+    expect(hubs.chain.length).toBe(length + 2);
+  });
+
+  it("an attempt that replaces another is signed by the same keys", async () => {
+    const hubs = recoveryHubs();
+    const http = { fetch: hubs.fetchImpl, retry: fast };
+    const { keys } = await guardedIdentity(hubs);
+    const first = await startRecovery(keys.identityId, [HUB_A], { ...http, now: 10 });
+    const second = await startRecovery(keys.identityId, [HUB_A], { ...http, now: 10, replaces: first });
+    expect(second.newController).toBe(first.newController);
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(second.state.request.opened_at).toBe(11);
   });
 
   it("a new device proves K guardians, waits for the vouch, and becomes the master; every old device is unlinked", async () => {
@@ -323,7 +422,7 @@ describe("recovery by guardians", () => {
     expect(policy.sequence).toBe(1);
 
     const attempt = await startRecovery(keys.identityId, [HUB_A], { fetch: hubs.fetchImpl, retry: fast, deviceLabel: "new laptop", now: 1_000 });
-    expect(attempt.state.request).toMatchObject({ running_hub: hubA.publicKey, based_on_seq: 0, policy_hash: recoveryPolicyHash(policy), device_label: "new laptop" });
+    expect(attempt.state.request).toMatchObject({ running_hub: hubA.publicKey, based_on_seq: 1, policy_hash: recoveryPolicyHash(policy), device_label: "new laptop" });
     const saved = RecoveryAttempt.fromJSON(JSON.stringify(attempt.toJSON()));
     await saved.provePhrase(phrases[0]!, { fetch: hubs.fetchImpl });
     await expect(saved.complete({ fetch: hubs.fetchImpl })).rejects.toThrow(/not vouched/);
@@ -337,7 +436,7 @@ describe("recovery by guardians", () => {
     expect(done.keys.isMaster).toBe(true);
     expect(done.keys.identityId).toBe(keys.identityId);
     expect(done.keys.chain.verifyCert(done.keys.subkeyCert)).toBe(true);
-    expect(done.keys.subkeyCert.control_seq).toBe(1);
+    expect(done.keys.subkeyCert.control_seq).toBe(2);
 
     // The old master and the old slave learn it from the hubs: both are unlinked.
     const old = await keys.adoptChain(hubs.chain);
@@ -358,7 +457,33 @@ describe("recovery by guardians", () => {
     await expect(attempt.provePhrase(phrases[0]!, { fetch: hubs.fetchImpl, retry: fast })).rejects.toMatchObject({ status: 409 });
   });
 
-  it("a recovery that loses the fork rule changes nothing; one that wins replaces a transfer", async () => {
+  it("a policy replaced meanwhile still recovers, by the guardian the user has, with every guardian", async () => {
+    const hubs = recoveryHubs();
+    const http = { fetch: hubs.fetchImpl, retry: fast };
+    const { keys, phrases, policy } = await guardedIdentity(hubs);
+    const later = [RecoveryPhrase.generate(), RecoveryPhrase.generate()];
+    await publishRecoveryPolicy(keys, policyBody(later), http);
+    const starts = await recoveryPolicies(keys.identityId, [HUB_A], http);
+    expect(starts.map((s) => [s.policy.sequence, s.chain.sequence, s.until !== undefined])).toEqual([
+      [2, 2, false],
+      [1, 1, true],
+    ]);
+    const under = async (p: RecoveryPhrase) => (await recoveryPolicies(keys.identityId, [HUB_A], http)).find((s) => s.policy.factors.some((f) => f.public_data[0] === p.publicKey));
+    expect((await startRecovery(keys.identityId, [HUB_A], { ...http, from: await under(later[0]!) })).state.request.based_on_seq).toBe(2);
+
+    const attempt = await startRecovery(keys.identityId, [HUB_A], { ...http, from: await under(phrases[0]!), now: 1_000 });
+    expect(attempt.state.request).toMatchObject({ based_on_seq: 1, policy_hash: recoveryPolicyHash(policy) });
+    expect(attempt.guardiansNeeded).toBe(policy.factors.length);
+    for (const p of phrases) await attempt.provePhrase(p, http);
+    hubs.vouch(attempt.requestId);
+    const done = await attempt.complete({ ...http, now: 1_000 + 86_400 });
+    expect(done.accepted).toEqual([HUB_A, HUB_B]);
+    expect(done.record.sequence).toBe(2);
+    // The device that saved the later guardians is on the branch that lost.
+    expect(await keys.adoptChain(hubs.chain)).toMatchObject({ verdict: "replaced", recovery: true, lostMaster: true, unlinked: true });
+  });
+
+  it("a recovery replaces a transfer where they part, whatever the lengths and whichever hub answers first", async () => {
     const hubs = recoveryHubs();
     const { keys, phrases } = await guardedIdentity(hubs);
     const attempt = await startRecovery(keys.identityId, [HUB_A], { fetch: hubs.fetchImpl, retry: fast, now: 10 });
@@ -378,10 +503,35 @@ describe("recovery by guardians", () => {
     const phone = await linked(keys);
     const transfer = keys.signTransfer(phone.offerControllerCandidate(), [phone.publicKey], [homeHubListHash((await hubsList(hubs))!), recoveryPolicyHash(hubs.policy()!)]);
     const transferred = await verifyControlChain(keys.identityId, [...prev.records, transfer]);
-    // A fork with a recovery in it: the lower record hash wins, whichever side it is on.
-    const recoveryWins = controlRecordHash(record) < controlRecordHash(transfer);
-    expect(compareChains(transferred, recovered)).toMatchObject({ verdict: recoveryWins ? "replaced" : "loses", at: 1 });
-    expect(compareChains(recovered, transferred)).toMatchObject({ verdict: recoveryWins ? "loses" : "replaced", at: 1 });
+    const other = await verifyControlChain(keys.identityId, [...prev.records, keys.signPolicyTransfer([], [])]);
+    const longer = other.clone();
+    const k = keys.toJSON();
+    await longer.push(
+      buildTransferRecord({ prev: other.head, outgoing: seedSigner(k.candidate_seed_hex!), newControllerPubkey: "ab".repeat(32), newSubkey: keys.publicKey, carriedSubkeys: [keys.publicKey], carriedRecords: [], issuedAt: 1 }),
+    );
+    for (const t of [transferred, longer]) {
+      expect(compareChains(t, recovered)).toMatchObject({ verdict: "replaced", at: 2 });
+      expect(compareChains(recovered, t)).toMatchObject({ verdict: "loses", at: 2 });
+      expect(preferredChain(t, recovered)).toBe(recovered);
+      expect(preferredChain(recovered, t)).toBe(recovered);
+    }
+    expect(checkPin(pinOf(longer), recovered)).toBe("fork");
+    expect(() => checkPin(pinOf(longer), transferred)).toThrow(ControlRollbackError);
+    // Two transfers conflict, unless some hub holds the recovery that ended both.
+    const serve = (...chains: ControlChain[]) =>
+      readControlChain(chains.map((_, i) => `https://h${i}.test`), keys.identityId, {
+        fetch: (async (url: RequestInfo | URL) => Response.json(chains[Number(/h(\d)/.exec(String(url))![1])]!.records)) as typeof fetch,
+      });
+    await expect(serve(transferred, longer)).rejects.toThrow(IdentityConflictError);
+    for (const order of [[transferred, longer, recovered], [recovered, longer, transferred], [longer, recovered, transferred]]) {
+      const read = await serve(...order);
+      expect(read.chain!.headHash).toBe(recovered.headHash);
+      expect(read.sources.filter((s) => s.behind).length).toBe(2);
+    }
+
+    // The same evidence on a record that does not carry the policy proves nothing.
+    const bare = await verifyControlChain(keys.identityId, hubs.chain.slice(0, 1));
+    expect(bare.anchorsPolicy(recoveryPolicyHash(hubs.policy()!))).toBe(false);
   });
 
   it("a friend accepts, is named by commitment, and approves through their own identity", async () => {

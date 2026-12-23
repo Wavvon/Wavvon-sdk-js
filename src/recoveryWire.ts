@@ -435,6 +435,11 @@ export function phraseProofSigningBytes(requestHash: string, factorId: string): 
   return concatBytes(utf8("wavvon/recovery-phrase-proof/v1\0"), writeStr(requestHash), writeStr(factorId));
 }
 
+/** What the request's new controller key signs with an authenticator code: only the device that opened the request can spend its tries. */
+export function totpCodeSigningBytes(requestHash: string, factorId: string, code: string): Uint8Array {
+  return concatBytes(utf8("wavvon/recovery-totp-code/v1\0"), writeStr(requestHash), writeStr(factorId), writeStr(code));
+}
+
 /** One proof of one factor, tagged by `kind`. */
 export type FactorProof =
   | { kind: "phrase"; factor_id: string; signature: string }
@@ -566,6 +571,7 @@ export async function verifyRecoveryEvidence(e: RecoveryEvidence, record: Contro
   } catch (err) {
     no((err as Error).message);
   }
+  if (!prev.anchorsPolicy(policyHash)) no("the record it extends does not carry that policy");
   if (!prev.verifySignedRecord(policy.control_seq, recoveryPolicySigningBytes(policy), policy.signature)) no("the policy is not live in the era the request was made in");
   const requestHash = recoveryRequestHash(request);
   if (!policy.home_hubs.some((h) => h.hub_pubkey === vouch.hub_pubkey) || vouch.hub_pubkey !== request.running_hub) no("the vouch is not from the hub the request ran at");

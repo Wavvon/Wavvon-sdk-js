@@ -646,6 +646,8 @@ export class Devices {
     if (own && this.keys) await this.keys.adoptChain(fetched.records, servedBy);
     else await this.save(`control/${identityId}`, fetched.records);
     for (const r of fetched.records.slice(from)) {
+      // The same master device on a new key (it saved guardians): nothing changed for anyone.
+      if (r.kind === "transfer" && r.controller_subkey === fetched.records[r.sequence - 1]!.controller_subkey) continue;
       if (r.kind === "transfer" || r.kind === "recovery") {
         this.emit({ type: "identity_changed", identityId, own, kind: r.kind, sequence: r.sequence, vouchedBy: r.kind === "recovery" ? vouchOf(r) : undefined });
       }

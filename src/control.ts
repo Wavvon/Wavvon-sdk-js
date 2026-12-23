@@ -216,9 +216,9 @@ export function buildRecoveryRecord(opts: {
 export type ForkOutcome = "same" | "keep_first" | "keep_second" | "conflict";
 
 /**
- * The fork rule (identity-control.md §6): when either record is a recovery
- * the lower record hash wins everywhere; two transfers are an identity
- * conflict. Both must extend the same head.
+ * The fork rule (identity-control.md §6): a recovery wins over a transfer,
+ * the lower record hash decides between two recoveries, and two transfers are
+ * an identity conflict. Both must extend the same head.
  */
 export function forkWinner(a: ControlRecord, b: ControlRecord): ForkOutcome {
   if (a.identity_id !== b.identity_id || a.sequence !== b.sequence || a.prev_hash !== b.prev_hash) {
@@ -227,7 +227,9 @@ export function forkWinner(a: ControlRecord, b: ControlRecord): ForkOutcome {
   const ha = controlRecordHash(a);
   const hb = controlRecordHash(b);
   if (ha === hb) return "same";
-  if (a.kind !== "recovery" && b.kind !== "recovery") return "conflict";
+  const recovered = (r: ControlRecord) => r.kind === "recovery";
+  if (!recovered(a) && !recovered(b)) return "conflict";
+  if (recovered(a) !== recovered(b)) return recovered(a) ? "keep_first" : "keep_second";
   return ha < hb ? "keep_first" : "keep_second";
 }
 
@@ -331,6 +333,14 @@ export class ControlChain {
     return controlSeq === this.sequence || (this.head.carried_records ?? []).includes(recordHash);
   }
 
+  /**
+   * Whether record `seq` (the head by default) carries this policy: only then
+   * can a recovery that extends it use the policy.
+   */
+  anchorsPolicy(policyHash: string, seq = this.sequence): boolean {
+    return (this.recs[seq]?.carried_records ?? []).includes(policyHash);
+  }
+
   isLiveSubkey(controlSeq: number, subkey: string): boolean {
     return controlSeq === this.sequence || (this.head.carried_subkeys ?? []).includes(subkey);
   }
@@ -354,7 +364,12 @@ export class ControlChain {
 
   /** A copy, so a candidate extension can be tried without touching this one. */
   clone(): ControlChain {
-    return new ControlChain(this.identityId, [...this.recs]);
+    return this.upTo(this.sequence);
+  }
+
+  /** The chain as it was at record `seq`. */
+  upTo(seq: number): ControlChain {
+    return new ControlChain(this.identityId, this.recs.slice(0, seq + 1));
   }
 }
 
@@ -397,9 +412,17 @@ export async function verifyControlChain(identityId: string, records: readonly C
   return chain;
 }
 
-/** The longest of several verified chains; ties keep the first. */
-export function longestChain(chains: ControlChain[]): ControlChain | undefined {
-  return chains.reduce<ControlChain | undefined>((a, b) => (!a || b.sequence > a.sequence ? b : a), undefined);
+/**
+ * Which of two verified chains of one identity to act under: the longer one
+ * when one extends the other, else what `forkWinner` says where they part,
+ * whatever their length. On a conflict `held` stays.
+ */
+export function preferredChain(held: ControlChain, other: ControlChain): ControlChain {
+  for (let i = 0; i <= Math.min(held.sequence, other.sequence); i++) {
+    const [a, b] = [held.records[i]!, other.records[i]!];
+    if (controlRecordHash(a) !== controlRecordHash(b)) return forkWinner(a, b) === "keep_second" ? other : held;
+  }
+  return other.sequence > held.sequence ? other : held;
 }
 
 /** What a peer remembers of an identity: the highest control sequence seen and the head hash there. */
@@ -415,9 +438,15 @@ export function pinOf(chain: ControlChain): ControlPin {
   return { identity_id: chain.identityId, sequence: chain.sequence, head_hash: chain.headHash };
 }
 
-/** Checks a verified chain against a pin. A chain below the pin throws `ControlRollbackError`. */
+/**
+ * Checks a verified chain against a pin. A chain below the pin throws
+ * `ControlRollbackError`, unless it holds a recovery: that one may have
+ * replaced a longer branch, so it is a `fork` to settle with `compareChains`
+ * against the chain the pin was taken from.
+ */
 export function checkPin(pin: ControlPin, chain: ControlChain, hubUrl?: string): PinVerdict {
   if (chain.identityId !== pin.identity_id) fail("chain is for another identity");
+  if (chain.sequence < pin.sequence && chain.records.some((r) => r.kind === "recovery")) return "fork";
   if (chain.sequence < pin.sequence) throw new ControlRollbackError(pin.identity_id, pin.sequence, chain.sequence, hubUrl);
   const at = chain.records[pin.sequence]!;
   if (controlRecordHash(at) !== pin.head_hash) return "fork";
@@ -430,7 +459,7 @@ export type ChainComparison =
   | { verdict: "same" }
   /** The fetched chain extends the known one. */
   | { verdict: "advances" }
-  /** The fetched chain forks off the known one and wins the fork (a recovery with the lower record hash). */
+  /** The fetched chain forks off the known one and wins the fork (it is a recovery), whatever its length. */
   | { verdict: "replaced"; at: number }
   /** The fetched chain forks off and loses: the known one stays, the serving hub is on the losing branch. */
   | { verdict: "loses"; at: number };

@@ -382,14 +382,37 @@ describe("recovery by guardians", () => {
     expect(hubs.chain.length).toBe(length);
   });
 
+  it("a second try after a lost answer keeps the master role", async () => {
+    const hubs = recoveryHubs();
+    const { keys, policy } = await guardedIdentity(hubs);
+    let lose = true;
+    const flaky = (async (url: string, init?: RequestInit) => {
+      const res = await hubs.fetchImpl(url, init);
+      if (lose && init?.method === "POST" && String(url).endsWith("/control")) throw new TypeError("connection reset");
+      return res;
+    }) as typeof fetch;
+    const opts = { fetch: flaky, retry: fast };
+    const sign = () => keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    const length = hubs.chain.length;
+    await expect(anchorRecoveryPolicy(keys, sign(), [HUB_A], opts)).rejects.toThrow();
+    expect(hubs.chain.length).toBe(length + 1);
+    lose = false;
+    await expect(anchorRecoveryPolicy(keys, sign(), [HUB_A], opts)).rejects.toThrow(/sign the policy again/);
+    expect(keys.isMaster).toBe(true);
+    await anchorRecoveryPolicy(keys, sign(), [HUB_A], opts);
+    expect(keys.isMaster).toBe(true);
+    expect(hubs.chain.length).toBe(length + 2);
+  });
+
   it("an attempt that replaces another is signed by the same keys", async () => {
     const hubs = recoveryHubs();
     const http = { fetch: hubs.fetchImpl, retry: fast };
     const { keys } = await guardedIdentity(hubs);
     const first = await startRecovery(keys.identityId, [HUB_A], { ...http, now: 10 });
-    const second = await startRecovery(keys.identityId, [HUB_A], { ...http, now: 20, replaces: first });
+    const second = await startRecovery(keys.identityId, [HUB_A], { ...http, now: 10, replaces: first });
     expect(second.newController).toBe(first.newController);
     expect(second.requestId).not.toBe(first.requestId);
+    expect(second.state.request.opened_at).toBe(11);
   });
 
   it("a new device proves K guardians, waits for the vouch, and becomes the master; every old device is unlinked", async () => {

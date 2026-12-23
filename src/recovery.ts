@@ -22,7 +22,7 @@ import { WavvonError } from "./errors.js";
 import { deviceIdlePolicyHash } from "./deviceWire.js";
 import { getHomeHubDesignation, homeHubListHash, verifyHomeHubList, type HomeHubList } from "./homeHub.js";
 import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
-import { NoHomeHubError, liveState } from "./identityControl.js";
+import { NoHomeHubError, liveState, refreshControl } from "./identityControl.js";
 import { IdentityKeys, type ChainChange } from "./identityKeys.js";
 import {
   buildGuardianAcceptance,
@@ -351,7 +351,8 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
       home_hubs_hash: homeHubListHash(list),
       new_subkey: subkey.publicKey,
       device_label: label,
-      opened_at: opts.now ?? now(),
+      // Later than the one it replaces, so every hub agrees on the newest.
+      opened_at: Math.max(opts.now ?? now(), before ? before.request.opened_at + 1 : 0),
     });
     try {
       await hubCall(hub.url, `/identity/${identityId}/recovery/requests`, { method: "POST", body: request }, opts);
@@ -546,6 +547,10 @@ export async function anchorRecoveryPolicy(
   hubs: readonly HubTarget[],
   opts: HubCallOptions & { now?: number } = {},
 ): Promise<{ change: ChainChange } & FanOut> {
+  // A hub may hold a record of an earlier try whose answer was lost, and the
+  // key it names is only in this key file: take it up before making another.
+  const { change } = await refreshControl(keys, hubs, opts);
+  if (change.verdict !== "same") throw new ControlChainError("the control chain moved meanwhile: sign the policy again");
   const state = await liveState(keys, hubs, opts);
   if (!state.homeHubs) throw new NoHomeHubError();
   const records = [homeHubListHash(state.homeHubs), recoveryPolicyHash(policy), ...state.idlePolicies.map(deviceIdlePolicyHash)];
@@ -585,6 +590,7 @@ export async function publishRecoveryPolicy(
     }
     sequence = current + 1;
   }
+  await refreshControl(keys, hubs, opts);
   const policy = keys.signRecoveryPolicy({ ...body, sequence, issued_at: body.issued_at ?? now() });
   await anchorRecoveryPolicy(keys, policy, hubs, opts);
   const out = await toEveryHub(hubs, (hub) => putRecoveryPolicy(hub, policy, opts));

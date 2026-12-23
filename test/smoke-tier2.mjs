@@ -407,12 +407,13 @@ await step("9 transfer of the master role to the paired device", async () => {
   const waiting = await controllerCandidates(keysA, [HUB], http);
   const mine = waiting.find((c) => c.candidate_pubkey === offered.candidate.candidate_pubkey);
   must(mine, `candidates: ${JSON.stringify(waiting)}`);
+  const before = keysA.chain.sequence;
   const out = await transferControl(keysA, mine, [HUB], http);
   must(out.change?.lostMaster && !keysA.isMaster, "A is still the master");
   const r = await refreshControl(paired.keys, [HUB], http);
   must(r.change?.becameMaster && paired.keys.isMaster, "D did not become the master");
   const chain = await getControlChain(HUB, idA, http);
-  must(chain?.sequence === 1 && chain.head.kind === "transfer", `head ${chain?.sequence}`);
+  must(chain?.sequence === before + 1 && chain.head.kind === "transfer", `head ${chain?.sequence}`);
   must(chain.verifyCert(keysA.subkeyCert), "A's cert died with the transfer");
   return "A is a linked device, D the master, both certs live";
 });

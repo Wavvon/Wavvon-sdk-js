@@ -99,7 +99,9 @@ export class IdentityKeys implements Identity {
   private controllerSeed: Uint8Array | undefined;
   private candidateSeed: Uint8Array | undefined;
   private blob: Uint8Array | undefined;
-  private listeners = new Set<(keys: IdentityKeys) => void>();
+  private listeners = new Set<(keys: IdentityKeys) => unknown>();
+  private saving: Promise<unknown> = Promise.resolve();
+  private stored: (() => Promise<IdentityKeyFile | null>) | undefined;
 
   private constructor(
     private file: Omit<IdentityKeyFile, "subkey_seed_hex" | "controller_seed_hex" | "candidate_seed_hex" | "blob_key_hex">,
@@ -247,20 +249,57 @@ export class IdentityKeys implements Identity {
     };
   }
 
-  /** Called after every change the program should persist (a new chain, the master role moving, a new blob key). */
-  onChange(fn: (keys: IdentityKeys) => void): () => void {
+  /**
+   * Called after every change the program should persist (a new chain, the
+   * master role moving, a new blob key). A returned promise is awaited where a
+   * new controller key must be on disk before it is used (`saved`).
+   */
+  onChange(fn: (keys: IdentityKeys) => unknown): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
 
+  /** Resolves when every `onChange` listener has written what changed so far; throws when one could not. */
+  async saved(): Promise<void> {
+    await this.saving;
+  }
+
+  /**
+   * For a key file that several copies of this object share, such as the tabs
+   * of one browser: how to read it again. When the chain moves to a controller
+   * key this copy does not hold, the file is read before giving up the master
+   * role, since another copy may have made that key.
+   */
+  shareStored(read: () => Promise<IdentityKeyFile | null>): void {
+    this.stored = read;
+  }
+
   private changed() {
+    const writes: unknown[] = [];
     for (const fn of this.listeners) {
       try {
-        fn(this);
-      } catch {
-        // a listener's failure is its own
+        writes.push(fn(this));
+      } catch (e) {
+        writes.push(Promise.reject(e instanceof Error ? e : new Error(String(e))));
       }
     }
+    this.saving = Promise.all(writes);
+    // a listener's failure is its own, unless `saved` asks
+    this.saving.catch(() => {});
+  }
+
+  private holds(pubkey: string): boolean {
+    return [this.controllerSeed, this.candidateSeed].some((s) => s && seedSigner(s).publicKey === pubkey);
+  }
+
+  /** The seed for `pubkey` in the shared key file, when another copy put it there. */
+  private async storedSeed(pubkey: string): Promise<Uint8Array | undefined> {
+    const file = await this.stored?.().catch(() => null);
+    if (!file || file.identity_id !== this.identityId || file.subkey_seed_hex !== bytesToHex(this.subkeySeed)) return undefined;
+    return [file.controller_seed_hex, file.candidate_seed_hex]
+      .filter((h): h is string => !!h)
+      .map((h) => seedBytes(h, "controller seed"))
+      .find((s) => seedSigner(s).publicKey === pubkey);
   }
 
   // ---- Identity ----
@@ -350,8 +389,13 @@ export class IdentityKeys implements Identity {
    */
   async adoptChain(records: readonly ControlRecord[], hubUrl?: string): Promise<ChainChange> {
     const chain = await verifyControlChain(this.identityId, records);
+    const seed = this.stored && !this.holds(chain.headController) ? await this.storedSeed(chain.headController) : undefined;
     const cmp = compareChains(this.ctl, chain, hubUrl);
     if (cmp.verdict === "same" || cmp.verdict === "loses") return { verdict: "same" };
+    if (seed) {
+      this.candidateSeed?.fill(0);
+      this.candidateSeed = seed;
+    }
     const from = cmp.verdict === "replaced" ? cmp.at : this.ctl.sequence + 1;
     const fresh = chain.records.filter((r) => r.sequence >= from);
     const change: ChainChange = {

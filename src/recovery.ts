@@ -5,7 +5,7 @@
 // approves; a hub admin decides. The SDK exposes the actions; the program
 // decides when to take them.
 
-import { bytesToHex } from "./bytes.js";
+import { bytesToHex, hexToBytes } from "./bytes.js";
 import { ok, type WavvonClient } from "./client.js";
 import {
   ControlChainError,
@@ -299,6 +299,11 @@ export interface StartRecoveryOptions extends HubCallOptions {
   runningHub?: string;
   /** The policy to recover under, one of `recoveryPolicies`. Default: the first of them. */
   from?: RecoveryStart;
+  /**
+   * An attempt of this device that the new one takes the place of: the same
+   * keys sign it, and the hubs close the older request.
+   */
+  replaces?: RecoveryAttempt;
   /** Any hub that knows the identity, to read the chain, home hubs and policy from. Default: the policy's own. */
   via?: string;
   deviceLabel?: string;
@@ -319,8 +324,10 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
   const start = opts.from ?? (await recoveryPolicies(identityId, where, opts))[0];
   if (!start) throw new WavvonError("this identity has no recovery policy");
   const { chain, policy, homeHubs: list } = start;
-  const controllerSeed = random32();
-  const subkeySeed = random32();
+  const before = opts.replaces?.state;
+  if (before && before.identity_id !== identityId) throw new TypeError("the attempt to replace is for another identity");
+  const controllerSeed = before ? hexToBytes(before.controller_seed_hex) : random32();
+  const subkeySeed = before ? hexToBytes(before.subkey_seed_hex) : random32();
   const controller = seedSigner(controllerSeed);
   const subkey = seedSigner(subkeySeed);
   const label = opts.deviceLabel ?? "";
@@ -545,6 +552,8 @@ export async function anchorRecoveryPolicy(
   const record = keys.signPolicyTransfer(state.subkeys, records, opts.now);
   const chain = [...keys.controlChain, record];
   const hash = controlRecordHash(record);
+  // Lost now, the new key would take the identity with it.
+  await keys.saved();
   const out = await toEveryHub(hubs, async (hub) => {
     const answer = await postControlChain(hub, keys.identityId, chain, opts);
     if (answer.head_hash !== hash) throw new ControlChainError(`${hubUrlOf(hub)} did not take the new record (${answer.outcome})`);

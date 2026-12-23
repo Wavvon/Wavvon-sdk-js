@@ -346,6 +346,52 @@ describe("recovery by guardians", () => {
     expect(await getRecoveryPolicy(HUB_A, keys.identityId, { fetch: hubs.fetchImpl, retry: fast })).toEqual(next);
   });
 
+  it("two copies of one key file both stay the master when either saves the guardians", async () => {
+    const hubs = recoveryHubs();
+    const http = { fetch: hubs.fetchImpl, retry: fast };
+    const { keys, policy } = await guardedIdentity(hubs);
+    let file = keys.toJSON();
+    const other = await IdentityKeys.load(file);
+    for (const copy of [keys, other]) {
+      copy.onChange(async (k) => {
+        await Promise.resolve();
+        file = k.toJSON();
+      });
+      copy.shareStored(async () => file);
+    }
+    const next = keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    await anchorRecoveryPolicy(keys, next, [HUB_A], http);
+    const change = await other.adoptChain(hubs.chain);
+    expect(change.lostMaster).toBeUndefined();
+    expect(other.isMaster).toBe(true);
+    await other.saved();
+    expect(file.controller_seed_hex).toBe(keys.toJSON().controller_seed_hex);
+    // Without the shared file the same news takes the role away.
+    const alone = await IdentityKeys.load({ ...file, control: file.control.slice(0, 1), controller_seed_hex: undefined });
+    expect((await alone.adoptChain(hubs.chain)).becameMaster).toBeUndefined();
+    expect(alone.isMaster).toBe(false);
+  });
+
+  it("nothing is sent when the new key could not be saved", async () => {
+    const hubs = recoveryHubs();
+    const { keys, policy } = await guardedIdentity(hubs);
+    const length = hubs.chain.length;
+    keys.onChange(() => Promise.reject(new Error("disk full")));
+    const next = keys.signRecoveryPolicy({ ...policy, sequence: policy.sequence + 1, issued_at: policy.issued_at + 1 });
+    await expect(anchorRecoveryPolicy(keys, next, [HUB_A], { fetch: hubs.fetchImpl, retry: fast })).rejects.toThrow("disk full");
+    expect(hubs.chain.length).toBe(length);
+  });
+
+  it("an attempt that replaces another is signed by the same keys", async () => {
+    const hubs = recoveryHubs();
+    const http = { fetch: hubs.fetchImpl, retry: fast };
+    const { keys } = await guardedIdentity(hubs);
+    const first = await startRecovery(keys.identityId, [HUB_A], { ...http, now: 10 });
+    const second = await startRecovery(keys.identityId, [HUB_A], { ...http, now: 20, replaces: first });
+    expect(second.newController).toBe(first.newController);
+    expect(second.requestId).not.toBe(first.requestId);
+  });
+
   it("a new device proves K guardians, waits for the vouch, and becomes the master; every old device is unlinked", async () => {
     const hubs = recoveryHubs();
     const { keys, phrases, policy } = await guardedIdentity(hubs);

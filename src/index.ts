@@ -421,6 +421,7 @@ export {
   buildIdentityListing,
   publishClientListing,
   publishListing,
+  listingSigner,
   unpublishClientListing,
   unpublishListing,
   type DirectoryOptions,

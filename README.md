@@ -180,6 +180,12 @@ signature, an older `listedAt`) throws `DirectoryError` with the reason the
 directory gave; 429 and 5xx are retried like hub calls. See
 [examples/publish-listing.mjs](examples/publish-listing.mjs).
 
+An `IdentityKeys` (a controlled identity) is filed under its identity id:
+the listing carries the control chain and is signed by the controller key,
+so only the master device publishes or removes it; a linked device gets
+`NotMasterError` before anything is sent. `listingSigner` says which key
+signs and which id the listing is filed under.
+
 ## Publishing from the command line
 
 The package carries a `wavvon` command that publishes a listing file without

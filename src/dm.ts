@@ -46,6 +46,8 @@ export interface Conversation {
   /** `"dm"`: direct messages are 1:1 only. */
   conv_type: string;
   members: string[];
+  /** The name of each member the hub knows one for, by key. An older hub sends none. */
+  member_names?: Record<string, string>;
   created_at?: number;
   last_activity_at?: number;
 }

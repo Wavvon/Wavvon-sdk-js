@@ -55,8 +55,8 @@ export interface PublishHomeHubsResult extends FanOut {
  * The master signs the home hub list the user (or the program's operator)
  * chose and writes it to every hub in it, after the chain, which a hub needs
  * to check the signature. Each hub must have met the identity (signed in
- * once). An existing recovery policy names the home hubs too: re-sign it
- * after changing the list (`signRecoveryPolicy`), or the hubs refuse it.
+ * once). An existing recovery policy names the home hubs too: publish it again
+ * after changing the list (`publishRecoveryPolicy`), or the hubs refuse it.
  */
 export async function publishHomeHubs(
   keys: IdentityKeys,
@@ -88,7 +88,7 @@ export interface RefreshControlResult {
 
 /**
  * Reads the chain from every hub given (the home hubs, plus any hub the
- * program is on), adopts the longest valid one, and re-publishes it to the
+ * program is on), adopts the one the fork rule prefers, and re-publishes it to the
  * hubs that are behind. Call it on `identity_control_changed` and on connect.
  * A chain below this device's pin is refused (`ControlRollbackError` when
  * every hub is behind).
@@ -117,7 +117,8 @@ export interface LiveState {
  * Gathers what is live under the head from the home hubs: device certs that
  * verify and are not revoked, the home hub list, the recovery policy and
  * every device's idle policy. A transfer carries all of it, so nothing has
- * to be re-signed.
+ * to be re-signed. Throws when no hub says which devices are linked: a
+ * transfer made without that would unlink them.
  */
 export async function liveState(keys: IdentityKeys, hubs: readonly HubTarget[], opts: HubCallOptions = {}): Promise<LiveState> {
   const chain = keys.chain;
@@ -133,8 +134,8 @@ export async function liveState(keys: IdentityKeys, hubs: readonly HubTarget[], 
   };
   const answers = await fromEveryHub(hubs, async (hub) => {
     const [certs, revocations, keys, held] = await Promise.all([
-      listDeviceCerts(hub, id, opts).catch(() => []),
-      listDeviceRevocations(hub, id, opts).catch(() => []),
+      listDeviceCerts(hub, id, opts),
+      listDeviceRevocations(hub, id, opts),
       hubCall(hub, `/identity/${id}/device-keys`, {}, opts)
         .then((res) => res.json() as Promise<Idle>)
         // a hub that is down only hides what it knows
@@ -143,6 +144,8 @@ export async function liveState(keys: IdentityKeys, hubs: readonly HubTarget[], 
     ]);
     return { certs, revocations, keys, held };
   });
+  const failed = answers.find((a) => !a.ok);
+  if (failed && !failed.ok && !answers.some((a) => a.ok)) throw failed.error;
   for (const answer of answers) {
     if (!answer.ok) continue;
     const { certs, revocations, keys, held } = answer.value;

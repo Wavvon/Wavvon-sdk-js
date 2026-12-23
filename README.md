@@ -137,8 +137,8 @@ policy and never transfers on its own. The program calls the action.
 | Idle limit of a linked device | master | `client.devices().setIdleDays(deviceId, days)` |
 | Move the master role | linked device, then master | `offerToBecomeMaster`, `controllerCandidates`, `transferControl` |
 | Follow the chain | any device | `refreshControl(keys, hubs)` (or `keys.adoptChain`) |
-| Guardians | master | `RecoveryPhrase`, `enrolRecoveryTotp`, `startPasskeyRegistration`, `friendGuardian` + `putRecoveryFriends`, `adminFactor`, then `publishRecoveryPolicy` (`recoveryPolicyWarnings` first) |
-| Recover a lost identity | new device | `startRecovery`, `RecoveryAttempt.provePhrase/proveTotp/passkeyPages`, `complete` |
+| Guardians | master | `RecoveryPhrase`, `enrolRecoveryTotp`, `startPasskeyRegistration`, `friendGuardian` + `putRecoveryFriends`, `adminFactor`, then `publishRecoveryPolicy` (`recoveryPolicyWarnings` first); it also moves the master to a new controller key, so save the key file on its change |
+| Recover a lost identity | new device | `startRecovery` (`guardian` picks a policy replaced in the last 30 days, which needs every guardian), `RecoveryAttempt.provePhrase/proveTotp/passkeyPages`, `complete` |
 | Stop a recovery | master | `cancelRecovery(keys, requestHash, hubs)` on `identity_recovery_requested` |
 | Be a guardian | a friend, a hub admin | `acceptGuardianRole`, `approveAsFriend`; `listAdminRecoveryRequests`, `decideAdminRecovery` |
 

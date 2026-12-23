@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { bytesToHex, hexToBytes } from "../src/bytes.js";
 import {
+  ControlChain,
   ControlChainError,
   RecoveryPhrase,
   buildControllerCandidate,
@@ -18,6 +19,7 @@ import {
   controlRecordSigningBytes,
   controllerCandidateSigningBytes,
   factorAttestationSigningBytes,
+  forkWinner,
   friendCommitment,
   guardianAcceptanceSigningBytes,
   guardianApprovalSigningBytes,
@@ -45,6 +47,7 @@ import {
   verifyPairingClaim,
   verifyPairingOffer,
   verifyRecoveryCancel,
+  verifyRecoveryEvidence,
   verifyRecoveryRequest,
   verifyRecoveryVouch,
   verifyRevocation,
@@ -54,7 +57,7 @@ import {
   type ControlRecord,
   type SubkeyCert,
 } from "../src/index.js";
-import { vectorAttestation, vectorChain, vectorEvidence, vectorPolicy, vectorRequest, vectorVouch } from "./controlVectors.js";
+import { record, vectorAttestation, vectorChain, vectorEvidence, vectorPolicy, vectorRequest, vectorVouch } from "./controlVectors.js";
 import { fixture, vector, vectorsPresent } from "./vectors.js";
 
 function cert(): SubkeyCert {
@@ -111,6 +114,25 @@ describe.runIf(vectorsPresent)("identity control vectors (wire-vectors.json)", (
     const twoRecords = await verifyControlChain(g!.identity_id, [g!, t!]);
     expect(twoRecords.verifyCert(cert())).toBe(true);
     expect(chain.verifyCert(cert())).toBe(false);
+  });
+
+  it("control_transfer_fork: the recovery wins against a transfer with a lower hash", () => {
+    const v = vector("control_transfer_fork");
+    const fork = record("control_transfer_fork", vector("control_transfer").record_hash);
+    expect(controlRecordHash(fork)).toBe(v.record_hash);
+    const recovery = vectorChain()[2]!;
+    expect(controlRecordHash(fork) < controlRecordHash(recovery)).toBe(true);
+    expect(v.winner).toBe("control_recovery");
+    expect(forkWinner(fork, recovery)).toBe("keep_second");
+    expect(forkWinner(recovery, fork)).toBe("keep_first");
+  });
+
+  it("rejects a recovery under a policy the record before it does not carry", async () => {
+    const [g, t, r] = vectorChain();
+    const bare = ControlChain.fromGenesis(g!);
+    await bare.push(t!);
+    (bare.head as ControlRecord).carried_records = [];
+    await expect(verifyRecoveryEvidence(vectorEvidence(), r!, bare)).rejects.toThrow(/does not carry that policy/);
   });
 
   it("rejects a recovery whose evidence does not hold", async () => {

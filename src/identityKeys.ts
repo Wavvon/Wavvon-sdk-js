@@ -343,9 +343,10 @@ export class IdentityKeys implements Identity {
    * Adopts a chain read from the home hubs (or pushed by `identity_control_changed`).
    * Verified here; a strict prefix of what this device holds throws
    * `ControlRollbackError`. A fork is settled by the fork rule (a losing
-   * branch changes nothing); two transfers throw `IdentityConflictError`. On a transfer that took this device's
-   * candidate it becomes the master; on any move away from its controller key
-   * the key is zeroized.
+   * branch changes nothing); two transfers throw `IdentityConflictError`. On a
+   * transfer to a key this device made (its candidate, or the one of
+   * `signPolicyTransfer`) it uses that key from then on; on any move away from
+   * its controller key the key is zeroized.
    */
   async adoptChain(records: readonly ControlRecord[], hubUrl?: string): Promise<ChainChange> {
     const chain = await verifyControlChain(this.identityId, records);
@@ -366,7 +367,7 @@ export class IdentityKeys implements Identity {
       this.dropController();
       this.controllerSeed = this.candidateSeed;
       this.candidateSeed = undefined;
-      change.becameMaster = true;
+      if (!wasMaster) change.becameMaster = true;
     } else {
       if (this.controllerSeed && seedSigner(this.controllerSeed).publicKey !== chain.headController) {
         this.dropController();
@@ -501,5 +502,31 @@ export class IdentityKeys implements Identity {
       carriedRecords,
       issuedAt,
     });
+  }
+
+  /**
+   * How a recovery policy enters the chain (identity-recovery-guardians.md §3):
+   * the master moves to a new controller key on this same device, and the
+   * record carries `carriedRecords`, the policy's hash among them. The new key
+   * is kept in the key file from here on, so save it (`onChange`) before the
+   * record leaves; `adoptChain` starts using it. `anchorRecoveryPolicy` does
+   * all of this.
+   */
+  signPolicyTransfer(carriedSubkeys: string[], carriedRecords: string[], issuedAt = now()): ControlRecord {
+    this.notProgram("set up recovery");
+    const outgoing = this.master("set up recovery");
+    this.candidateSeed?.fill(0);
+    this.candidateSeed = randomSeed();
+    const record = buildTransferRecord({
+      prev: this.ctl.head,
+      outgoing,
+      newControllerPubkey: seedSigner(this.candidateSeed).publicKey,
+      newSubkey: this.publicKey,
+      carriedSubkeys: [...carriedSubkeys, this.publicKey],
+      carriedRecords,
+      issuedAt,
+    });
+    this.changed();
+    return record;
   }
 }

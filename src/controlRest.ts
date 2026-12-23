@@ -1,12 +1,12 @@
 // The control chain over REST (identity-control.md §6, §7, §9): read it from
-// every home hub and keep the longest valid one, refuse rollback, publish new
+// every home hub and keep the one the fork rule prefers, refuse rollback, publish new
 // records, and the short-lived controller candidates of a transfer.
 
 import {
   ControlChainError,
   ControlRollbackError,
   compareChains,
-  controlRecordHash,
+  preferredChain,
   verifyControlChain,
   verifyControllerCandidate,
   type ChainComparison,
@@ -58,7 +58,7 @@ export interface ControlSource {
 }
 
 export interface ReadControlChainResult {
-  /** The chain to use: the longest valid one, after the fork rule. Absent when no hub served one. */
+  /** The chain to use: the one the fork rule prefers, the longest where none forks. Absent when no hub served one. */
   chain?: ControlChain;
   /** How it compares with `known`; absent without one. */
   verdict?: ChainComparison["verdict"];
@@ -66,10 +66,10 @@ export interface ReadControlChainResult {
 }
 
 /**
- * Reads the chain from every hub given and keeps the longest valid one
- * (identity-control.md §6). A fork between hubs is settled by the fork rule
- * (two transfers throw `IdentityConflictError`). Against `known` (the chain
- * this reader already holds): a hub serving less is marked `behind`, and when
+ * Reads the chain from every hub given and keeps the one the fork rule
+ * prefers, the longest where none forks (identity-control.md §6). A fork
+ * between hubs that only two transfers make throws `IdentityConflictError`. Against `known` (the chain
+ * this reader already holds): a hub serving less, or a branch that lost, is marked `behind`, and when
  * every hub that answered is behind this throws `ControlRollbackError`. A
  * `loses` verdict means the hubs serve a losing fork; `known` stays.
  */
@@ -98,25 +98,19 @@ export async function readControlChain(
     }
   }
   let best: ControlChain | undefined;
+  for (const { chain } of valid) best = best ? preferredChain(best, chain) : chain;
+  if (!best) return { sources };
+  // Judged against the winner only: a recovery settles the conflict of two
+  // transfers it replaced, whichever hub answered first.
   for (const { chain, source } of valid) {
-    if (!best) {
-      best = chain;
-      continue;
-    }
+    if (chain.headHash === best.headHash) continue;
     try {
-      const c = compareChains(best, chain, source.hubUrl);
-      if (c.verdict === "advances" || c.verdict === "replaced") best = chain;
+      compareChains(best, chain, source.hubUrl);
     } catch (e) {
       if (!(e instanceof ControlRollbackError)) throw e;
     }
+    source.behind = true;
   }
-  if (!best) return { sources };
-  const mark = (pred: (c: ControlChain) => boolean) => {
-    for (const { chain, source } of valid) if (pred(chain)) source.behind = true;
-  };
-  const isPrefixOf = (short: ControlChain, long: ControlChain) =>
-    short.sequence < long.sequence && controlRecordHash(long.records[short.sequence]!) === short.headHash;
-  mark((c) => c !== best && isPrefixOf(c, best!));
   if (!opts.known) return { chain: best, sources };
   let verdict: ChainComparison["verdict"];
   try {

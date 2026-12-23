@@ -566,6 +566,7 @@ export async function verifyRecoveryEvidence(e: RecoveryEvidence, record: Contro
   } catch (err) {
     no((err as Error).message);
   }
+  if (!prev.anchorsPolicy(policyHash)) no("the record it extends does not carry that policy");
   if (!prev.verifySignedRecord(policy.control_seq, recoveryPolicySigningBytes(policy), policy.signature)) no("the policy is not live in the era the request was made in");
   const requestHash = recoveryRequestHash(request);
   if (!policy.home_hubs.some((h) => h.hub_pubkey === vouch.hub_pubkey) || vouch.hub_pubkey !== request.running_hub) no("the vouch is not from the hub the request ran at");

@@ -10,6 +10,8 @@ import { ok, type WavvonClient } from "./client.js";
 import {
   ControlChainError,
   buildRecoveryRecord,
+  controlRecordHash,
+  preferredChain,
   seedSigner,
   type ControlChain,
   type ControlRecord,
@@ -17,9 +19,11 @@ import {
 import { getControlChain, postControlChain, type ControlAnswer } from "./controlRest.js";
 import { toEveryHub, type FanOut } from "./devices.js";
 import { WavvonError } from "./errors.js";
-import { getHomeHubDesignation, homeHubListHash, type HomeHubList } from "./homeHub.js";
+import { deviceIdlePolicyHash } from "./deviceWire.js";
+import { getHomeHubDesignation, homeHubListHash, verifyHomeHubList, type HomeHubList } from "./homeHub.js";
 import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
-import { IdentityKeys } from "./identityKeys.js";
+import { NoHomeHubError, liveState } from "./identityControl.js";
+import { IdentityKeys, type ChainChange } from "./identityKeys.js";
 import {
   buildGuardianAcceptance,
   buildGuardianApproval,
@@ -27,6 +31,7 @@ import {
   friendCommitment,
   recoveryEvidenceHash,
   recoveryPolicyHash,
+  recoveryPolicySigningBytes,
   recoveryRequestHash,
   recoveryCancelSigningBytes,
   verifyGuardianAcceptance,
@@ -61,6 +66,74 @@ export async function lookupRecoveryPhrase(hub: HubTarget, phrase: RecoveryPhras
   return (await hubCall(hub, `/identity/recovery-lookup?phrase_pubkey=${key}`, {}, opts)).json() as Promise<RecoveryLookupHit[]>;
 }
 
+/** A policy a recovery may still start from after a change, with every guardian proven. */
+export interface EarlierRecoveryPolicy {
+  based_on_seq: number;
+  policy: RecoveryPolicy;
+  home_hubs: HomeHubList;
+  /** Unix seconds: a request must be opened before this. */
+  until: number;
+}
+
+/** What a hub's way back offers (identity-recovery-flow.md §4), newest first. Empty on a hub without `recovery.anchored`. */
+export async function getEarlierRecoveryPolicies(hub: HubTarget, identityId: string, opts?: HubCallOptions): Promise<EarlierRecoveryPolicy[]> {
+  const res = await hubCall(hub, `/identity/${identityId}/recovery/earlier`, { allow: [404] }, opts);
+  return res.status === 404 ? [] : ((await res.json()) as EarlierRecoveryPolicy[]);
+}
+
+/** A policy a recovery can start from now. */
+export interface RecoveryStart {
+  /** The chain up to the record the recovery will extend. */
+  chain: ControlChain;
+  policy: RecoveryPolicy;
+  homeHubs: HomeHubList;
+  /** Set on a policy replaced since: when its way back ends. Every guardian is needed then, not the threshold. */
+  until?: number;
+}
+
+/**
+ * Every policy a recovery of `identityId` can start from, as `hubs` serve
+ * them and the chain confirms them: the live one first, then the earlier ones,
+ * newest first.
+ */
+export async function recoveryPolicies(identityId: string, hubs: readonly HubTarget[], opts: HubCallOptions = {}): Promise<RecoveryStart[]> {
+  const chains: ControlChain[] = [];
+  for (const answer of await fromEveryHub(hubs, (hub) => getControlChain(hub, identityId, opts))) {
+    // another hub may serve it
+    if (answer.ok && answer.value) chains.push(answer.value);
+  }
+  if (!chains.length) throw new ControlChainError("no hub served the identity's control chain");
+  const head = chains.reduce(preferredChain);
+  const found = new Map<string, RecoveryStart>();
+  const add = (chain: ControlChain | undefined, seq: number, policy: RecoveryPolicy, homeHubs: HomeHubList, until?: number) => {
+    const hash = recoveryPolicyHash(policy);
+    if (!chain || !chain.anchorsPolicy(hash, seq)) return;
+    const base = chain.upTo(seq);
+    if (!base.verifySignedRecord(policy.control_seq, recoveryPolicySigningBytes(policy), policy.signature) || !verifyHomeHubList(homeHubs, base)) return;
+    const key = `${base.headHash}|${hash}|${homeHubListHash(homeHubs)}`;
+    const known = found.get(key);
+    if (!known || (known.until !== undefined && (until === undefined || until > known.until))) found.set(key, { chain: base, policy, homeHubs, until });
+  };
+  const held = await fromEveryHub(hubs, (hub) =>
+    Promise.all([
+      getRecoveryPolicy(hub, identityId, opts).catch(() => null),
+      getHomeHubDesignation(hub, identityId, { ...opts, chain: head }).catch(() => null),
+      getEarlierRecoveryPolicies(hub, identityId, opts).catch(() => []),
+    ]),
+  );
+  let list: HomeHubList | null = null;
+  for (const answer of held) if (answer.ok && answer.value[1] && (!list || answer.value[1].sequence > list.sequence)) list = answer.value[1];
+  for (const answer of held) {
+    if (!answer.ok) continue;
+    const [policy, , earlier] = answer.value;
+    if (policy && list) add(head, head.sequence, policy, list);
+    for (const e of earlier) add(chains.find((c) => c.anchorsPolicy(recoveryPolicyHash(e.policy), e.based_on_seq)), e.based_on_seq, e.policy, e.home_hubs, e.until);
+  }
+  return [...found.values()].sort(
+    (a, b) => Number(a.until !== undefined) - Number(b.until !== undefined) || b.chain.sequence - a.chain.sequence || b.policy.sequence - a.policy.sequence,
+  );
+}
+
 /** The policy a hub holds, or `null`. Verify it with the chain: `chain.verifySignedRecord(p.control_seq, recoveryPolicySigningBytes(p), p.signature)`. */
 export async function getRecoveryPolicy(hub: HubTarget, identityId: string, opts?: HubCallOptions): Promise<RecoveryPolicy | null> {
   const res = await hubCall(hub, `/identity/${identityId}/recovery-policy`, { allow: [404] }, opts);
@@ -69,8 +142,9 @@ export async function getRecoveryPolicy(hub: HubTarget, identityId: string, opts
 
 /**
  * Stores a signed policy (`IdentityKeys.signRecoveryPolicy`) on one hub. `publishRecoveryPolicy`
- * signs and stores on every home hub it names; this is for a caller that picks the hubs itself,
- * such as one that skips a hub it knows is down and sends it the policy later.
+ * does the whole of it; this is for a caller that picks the hubs itself, such as one that skips a
+ * hub it knows is down and sends it the policy later. A hub refuses a policy its control chain
+ * does not carry: `anchorRecoveryPolicy` first.
  */
 export async function putRecoveryPolicy(hub: HubTarget, policy: RecoveryPolicy, opts?: HubCallOptions): Promise<void> {
   await hubCall(hub, `/identity/${policy.identity_id}/recovery-policy`, { method: "PUT", body: policy }, opts);
@@ -98,6 +172,9 @@ export interface RecoveryRequestView {
   state: "open" | "cancelled" | "void" | "completed" | "expired";
   /** Every guardian proven: no cancel, transfer or new policy until it completes or expires. */
   locked: boolean;
+  /** The policy was replaced since: every guardian is needed. Absent on a hub without `recovery.anchored`. */
+  earlier?: boolean;
+  /** How many guardians this request needs. */
   threshold: number;
   factor_count: number;
   wait_seconds: number;
@@ -205,6 +282,8 @@ export interface RecoveryAttemptState {
   running_hub_url: string;
   home_hub_urls: string[];
   policy: RecoveryPolicy;
+  /** The policy was already replaced when the request was opened. */
+  earlier?: boolean;
   controller_seed_hex: string;
   subkey_seed_hex: string;
   device_label: string;
@@ -213,6 +292,13 @@ export interface RecoveryAttemptState {
 export interface StartRecoveryOptions extends HubCallOptions {
   /** The home hub to run the request at. Default: the first home hub of the policy that takes it. */
   runningHub?: string;
+  /**
+   * Which policy to recover under: the first, the live one before the earlier
+   * ones, with a guardian this accepts. Without it, the first there is. Give
+   * it what the user has in hand, such as
+   * `(f) => f.public_data[0] === phrase.publicKey`.
+   */
+  guardian?: (factor: Factor) => boolean;
   /** Any hub that knows the identity, to read the chain, home hubs and policy from. Default: the policy's own. */
   via?: string;
   deviceLabel?: string;
@@ -222,33 +308,20 @@ export interface StartRecoveryOptions extends HubCallOptions {
 
 /**
  * The recovering device, step 1 (identity-recovery-flow.md §1): reads the
- * chain, the live home hub list and policy, makes a new controller key and
- * subkey, and opens a request signed by the new controller at one home hub.
+ * chain and the policies it can start from (`recoveryPolicies`), makes a new
+ * controller key and subkey, and opens a request signed by the new controller
+ * at one home hub. A policy replaced less than 30 days ago can still be used,
+ * and then needs every guardian: `attempt.guardiansNeeded`.
  * Returns the attempt: persist `attempt.toJSON()` until it completes.
  */
 export async function startRecovery(identityId: string, hubs: readonly string[], opts: StartRecoveryOptions = {}): Promise<RecoveryAttempt> {
   const where = [...(opts.via ? [opts.via] : []), ...hubs].map(trim);
-  let chain: ControlChain | null = null;
-  let policy: RecoveryPolicy | null = null;
-  let list: HomeHubList | null = null;
-  for (const answer of await fromEveryHub(where, (hub) => getControlChain(hub, identityId, opts))) {
-    // another hub may serve it
-    const c = answer.ok ? answer.value : null;
-    if (c && (!chain || c.sequence > chain.sequence)) chain = c;
-  }
-  if (!chain) throw new ControlChainError("no hub served the identity's control chain");
-  const known = chain;
-  const held = await fromEveryHub(where, (hub) =>
-    Promise.all([getRecoveryPolicy(hub, identityId, opts).catch(() => null), getHomeHubDesignation(hub, identityId, { ...opts, chain: known }).catch(() => null)]),
-  );
-  for (const answer of held) {
-    if (!answer.ok) continue;
-    const [p, l] = answer.value;
-    if (p && (!policy || p.sequence > policy.sequence)) policy = p;
-    if (l && (!list || l.sequence > list.sequence)) list = l;
-  }
-  if (!policy) throw new WavvonError("this identity has no recovery policy");
-  if (!list) throw new WavvonError("no hub served the identity's home hub list");
+  const starts = await recoveryPolicies(identityId, where, opts);
+  if (!starts.length) throw new WavvonError("this identity has no recovery policy");
+  const guardian = opts.guardian;
+  const start = guardian ? starts.find((s) => s.policy.factors.some(guardian)) : starts[0];
+  if (!start) throw new WavvonError("no recovery policy of this identity has that guardian");
+  const { chain, policy, homeHubs: list } = start;
   const controllerSeed = random32();
   const subkeySeed = random32();
   const controller = seedSigner(controllerSeed);
@@ -291,6 +364,7 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
       running_hub_url: trim(hub.url),
       home_hub_urls: policy.home_hubs.map((h) => trim(h.url)),
       policy,
+      ...(start.until !== undefined && { earlier: true }),
       controller_seed_hex: bytesToHex(controllerSeed),
       subkey_seed_hex: bytesToHex(subkeySeed),
       device_label: label,
@@ -328,6 +402,11 @@ export class RecoveryAttempt {
   /** The new controller key's public half: show its fingerprint. */
   get newController(): string {
     return this.state.request.new_controller;
+  }
+
+  /** How many guardians have to be proven, as known at the start: a change made since raises it to all of them (`status().threshold`). */
+  get guardiansNeeded(): number {
+    return this.state.earlier ? this.factors.length : this.state.policy.threshold;
   }
 
   /** The factors of the policy the request runs against. */
@@ -383,8 +462,7 @@ export class RecoveryAttempt {
     const view = await this.status(opts);
     if (view.state !== "open" && view.state !== "completed") throw new WavvonError(`the request is ${view.state}`);
     if (!view.vouch || !view.proofs) throw new WavvonError("the running hub has not vouched yet: the wait is not over, or too few guardians are proven");
-    const chain = await this.headChain(opts);
-    if (chain.sequence !== this.state.request.based_on_seq) throw new ControlChainError("the identity moved on since the request was opened");
+    const chain = await this.baseChain(opts);
     const evidence: RecoveryEvidence = { request: this.state.request, policy: this.state.policy, proofs: view.proofs, vouch: view.vouch };
     const controller = seedSigner(this.state.controller_seed_hex);
     const record = buildRecoveryRecord({
@@ -398,8 +476,8 @@ export class RecoveryAttempt {
     const next = chain.clone();
     await next.push(record);
     const out = await toEveryHub(this.state.home_hub_urls, async (hub) => {
-      const answer: ControlAnswer = await postControlChain(hub, this.identityId, [record], opts);
-      if (answer.sequence < record.sequence) throw new ControlChainError(`${hub} did not take the recovery (${answer.outcome})`);
+      const answer: ControlAnswer = await postControlChain(hub, this.identityId, [...next.records], opts);
+      if (answer.head_hash !== next.headHash) throw new ControlChainError(`${hub} did not take the recovery (${answer.outcome})`);
     });
     if (!out.accepted.length) throw out.failed[0]?.error ?? new ControlChainError("no home hub took the recovery");
     const keys = await IdentityKeys.fromRecovery({
@@ -411,15 +489,17 @@ export class RecoveryAttempt {
     return { keys, record, ...out };
   }
 
-  private async headChain(opts?: HubCallOptions): Promise<ControlChain> {
-    let best: ControlChain | undefined;
+  /** The chain up to the record the request extends, wherever the head went since. */
+  private async baseChain(opts?: HubCallOptions): Promise<ControlChain> {
+    const { based_on_seq: seq, policy_hash: hash } = this.state.request;
+    let served = false;
     for (const answer of await fromEveryHub(this.state.home_hub_urls, (hub) => getControlChain(hub, this.identityId, opts))) {
       // another home hub may serve it
-      const c = answer.ok ? answer.value : null;
-      if (c && (!best || c.sequence > best.sequence)) best = c;
+      if (!answer.ok || !answer.value) continue;
+      served = true;
+      if (answer.value.anchorsPolicy(hash, seq)) return answer.value.upTo(seq);
     }
-    if (!best) throw new ControlChainError("no home hub served the chain");
-    return best;
+    throw new ControlChainError(served ? "the identity's chain no longer goes through the record the request was made on" : "no home hub served the chain");
   }
 }
 
@@ -446,29 +526,59 @@ export function isMasterCancel(cancel: RecoveryCancel, chain: ControlChain): boo
 }
 
 /**
- * The master signs a policy and stores it on every home hub. Every hub
+ * Puts a signed policy into the control chain (identity-recovery-guardians.md
+ * §3): the master moves to a new controller key on this same device, in a
+ * record that carries the policy with every live device and record. The key
+ * file changes twice (`onChange`): once with the new key, before anything is
+ * sent, and once when `hubs` took the record. Throws when none did; the old
+ * key is kept then, and `refreshControl` settles it if one took it after all.
+ */
+export async function anchorRecoveryPolicy(
+  keys: IdentityKeys,
+  policy: RecoveryPolicy,
+  hubs: readonly HubTarget[],
+  opts: HubCallOptions & { now?: number } = {},
+): Promise<{ change: ChainChange } & FanOut> {
+  const state = await liveState(keys, hubs, opts);
+  if (!state.homeHubs) throw new NoHomeHubError();
+  const records = [homeHubListHash(state.homeHubs), recoveryPolicyHash(policy), ...state.idlePolicies.map(deviceIdlePolicyHash)];
+  const record = keys.signPolicyTransfer(state.subkeys, records, opts.now);
+  const chain = [...keys.controlChain, record];
+  const hash = controlRecordHash(record);
+  const out = await toEveryHub(hubs, async (hub) => {
+    const answer = await postControlChain(hub, keys.identityId, chain, opts);
+    if (answer.head_hash !== hash) throw new ControlChainError(`${hubUrlOf(hub)} did not take the new record (${answer.outcome})`);
+  });
+  if (!out.accepted.length) throw out.failed[0]?.error ?? new ControlChainError("no home hub took the new record");
+  return { change: await keys.adoptChain(chain), ...out };
+}
+
+/**
+ * The master signs a policy, puts it into the control chain
+ * (`anchorRecoveryPolicy`) and stores it on every home hub. Every hub
  * refuses one whose home hubs are not the live home hub list, that a single
- * home hub could satisfy alone, or with fewer than 2 guardians; a higher
- * sequence voids every open request. Show `recoveryPolicyWarnings` first.
+ * home hub could satisfy alone, or with fewer than 2 guardians. For 30 days a
+ * recovery can still start from the policy this one replaces, with all of its
+ * guardians. Show `recoveryPolicyWarnings` first. The key file changes: save
+ * it on `onChange`.
  */
 export async function publishRecoveryPolicy(
   keys: IdentityKeys,
   body: Omit<RecoveryPolicy, "identity_id" | "control_seq" | "signature" | "sequence" | "issued_at"> & { sequence?: number; issued_at?: number },
   opts: HubCallOptions = {},
 ): Promise<{ policy: RecoveryPolicy } & FanOut> {
+  const hubs = body.home_hubs.map((h) => h.url);
   let sequence = body.sequence;
   if (sequence === undefined) {
     let current = 0;
-    for (const answer of await fromEveryHub(body.home_hubs.map((h) => h.url), (hub) => getRecoveryPolicy(hub, keys.identityId, opts))) {
+    for (const answer of await fromEveryHub(hubs, (hub) => getRecoveryPolicy(hub, keys.identityId, opts))) {
       if (answer.ok) current = Math.max(current, answer.value?.sequence ?? 0);
     }
     sequence = current + 1;
   }
   const policy = keys.signRecoveryPolicy({ ...body, sequence, issued_at: body.issued_at ?? now() });
-  const out = await toEveryHub(
-    policy.home_hubs.map((h) => h.url),
-    (hub) => putRecoveryPolicy(hub, policy, opts),
-  );
+  await anchorRecoveryPolicy(keys, policy, hubs, opts);
+  const out = await toEveryHub(hubs, (hub) => putRecoveryPolicy(hub, policy, opts));
   return { policy, ...out };
 }
 

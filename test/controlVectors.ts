@@ -23,7 +23,7 @@ export const vectorHash = (name: string): string => {
   return signedRecordHash(hexToBytes(v.signing_bytes), v.signature);
 };
 
-function record(name: string, prevHash: string, evidence?: RecoveryEvidence): ControlRecord {
+export function record(name: string, prevHash: string, evidence?: RecoveryEvidence): ControlRecord {
   const v = vector(name);
   const i = v.inputs;
   return {

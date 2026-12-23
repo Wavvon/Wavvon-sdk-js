@@ -125,13 +125,13 @@ describe("a controlled identity's listing", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("is removed with the controller's signature and the chain in x-wavvon-control", async () => {
+  it("is removed with the controller's signature and the chain in the body", async () => {
     const keys = await IdentityKeys.create();
     const { calls, fetch } = fakeFetch([Response.json({ listed_at: 3 }), Response.json({ ok: true })]);
     expect(await unpublishListing(keys, { directory: "https://d.example", fetch })).toBe(true);
     expect(calls[1]!.url).toBe(`https://d.example/api/identities/${keys.identityId}`);
     const headers = calls[1]!.init.headers as Record<string, string>;
-    expect(JSON.parse(Buffer.from(headers["x-wavvon-control"]!, "base64url").toString())).toEqual([...keys.controlChain]);
+    expect(JSON.parse(calls[1]!.init.body as string)).toEqual({ control: [...keys.controlChain] });
     const message = new TextEncoder().encode(`wavvon-directory/delete/v1:identity:${keys.identityId}:3`);
     expect(ed25519.verify(fromB64url(headers["x-wavvon-signature"]!), message, Buffer.from(keys.chain.headController, "hex"))).toBe(true);
   });

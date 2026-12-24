@@ -371,6 +371,14 @@ describe("Dms (envelope v3)", () => {
     expect(odd({ poll: { type: "something_new" } })).toEqual({ content: "x" });
   });
 
+  it("names the messages a device could not open, and drops a wrong shape", async () => {
+    const { alice, bob } = await setup();
+    await alice.dms.send("c1", { content: "I could not open a message", unreadable: ["m1", "m2"] });
+    expect((await bob.dms.messages("c1"))[0]!.content?.unreadable).toEqual(["m1", "m2"]);
+    const read = (unreadable: unknown) => decodeDmPlaintext(new TextEncoder().encode(JSON.stringify({ content: "x", unreadable })));
+    for (const odd of [[], [7], [""], "m1", Array(51).fill("m")]) expect(read(odd)).toEqual({ content: "x" });
+  });
+
   it("carries a sticker with its bytes, and drops one whose hash or shape is wrong", async () => {
     const { alice } = await setup();
     const bytes = new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4]);

@@ -192,6 +192,24 @@ describe("pairing, both sides", () => {
     await expect(claimPairing(forged, "x", { fetch: fetchImpl })).rejects.toMatchObject({ kind: "wrong_identity" });
   });
 
+  it("calls a code out of date when only one home hub has the newer chain", async () => {
+    const behind = "https://behind.example";
+    for (const hubs of [[HUB, behind], [behind, HUB]]) {
+      const hub = fakeHub();
+      const keys = await master(hub);
+      const old = [...keys.controlChain];
+      let newer = old;
+      const both = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        hub.state.chains.set(keys.identityId, url.startsWith(behind) ? old : newer);
+        return hub.fetchImpl(url.replace(behind, HUB), init);
+      }) as typeof fetch;
+      const host = await createPairingOffer(keys, hubs, { fetch: both });
+      newer = [...old, keys.signPolicyTransfer([], [])];
+      await expect(claimPairing(parsePairingCode(host.code), "x", { fetch: both })).rejects.toMatchObject({ kind: "expired" });
+    }
+  });
+
   it("links a device approved after the master saved its guardians", async () => {
     const hub = fakeHub();
     const { fetchImpl } = hub;

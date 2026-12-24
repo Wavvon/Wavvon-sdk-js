@@ -289,8 +289,8 @@ export interface ClaimedPairing {
  * head, and claims it with a fresh subkey (any home hub can take it, so one
  * hostile or down hub does not block pairing). Throws
  * `PairingError("wrong_identity")` when no hub serves a chain the offer
- * verifies under, `PairingError("expired")` when the chain moved on since the
- * offer (the master makes a new one), `PairingError("unreachable")` when none
+ * verifies under, `PairingError("expired")` when any hub shows the chain moved on
+ * since the offer (the master makes a new one), `PairingError("unreachable")` when none
  * answers.
  */
 export async function claimPairing(
@@ -303,15 +303,16 @@ export async function claimPairing(
   const label = deviceLabel.trim() || "New device";
   const claim = buildPairingClaim(seed, offer.pairing_token, subkeyPubkey, label);
   let mismatch = false;
-  let outdated = false;
   const chains = await fromEveryHub(offer.home_hubs, (hubUrl) => getControlChain(hubUrl, offer.identity_id, opts));
+  // One hub showing the newer chain settles it: the master no longer takes this
+  // code, even where a hub that is behind still would.
+  if (chains.some((a) => a.ok && a.value && isOutdatedOffer(offer, a.value))) throw new PairingError("expired");
   for (const answer of chains) {
     if (!answer.ok) continue;
     const hubUrl = answer.hubUrl;
     const chain = answer.value;
     if (!chain || !verifyPairingOffer(offer, chain)) {
-      if (chain && isOutdatedOffer(offer, chain)) outdated = true;
-      else mismatch = true;
+      mismatch = true;
       continue;
     }
     try {
@@ -321,7 +322,7 @@ export async function claimPairing(
     }
     return { offer, chain, subkeySeed: seed, subkeyPubkey, deviceLabel: label, hubUrl: hubUrl.replace(/\/+$/, ""), fingerprint: deviceFingerprint(subkeyPubkey) };
   }
-  throw new PairingError(outdated ? "expired" : mismatch ? "wrong_identity" : "unreachable");
+  throw new PairingError(mismatch ? "wrong_identity" : "unreachable");
 }
 
 /** The chain the claiming hub serves now, when it extends the one claimed under. */

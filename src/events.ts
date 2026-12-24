@@ -102,6 +102,8 @@ export type KnownEvent =
   | { type: "typing"; channel_id: string; public_key: string; display_name: string | null; typing: boolean }
   /** `message_id` is missing from a hub before 0.13. A home hub may get an older message late: `timestamp` is when it was sent. */
   | { type: "dm"; conversation_id: string; message_id?: string; sender: string; sender_name: string | null; content: string; timestamp: number }
+  /** No home hub of the recipient took a DM of yours, after about 35 minutes of tries. */
+  | { type: "dm_delivery_failed"; conversation_id: string; message_id: string }
   | { type: "dm_typing"; conversation_id: string; sender: string; sender_name: string | null; typing: boolean }
   | { type: "dm_member_changed"; conversation_id: string; added: string[]; removed: string[] }
   /** An identity's list of device DM keys changed: refetch it. `master` is the identity id (the hub keeps the old field name). */
@@ -279,6 +281,7 @@ const KNOWN_TYPES = new Set<string>([
   "reactions_updated",
   "typing",
   "dm",
+  "dm_delivery_failed",
   "dm_typing",
   "dm_member_changed",
   "dm_devices_changed",

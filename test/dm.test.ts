@@ -274,6 +274,16 @@ describe("Dms (envelope v3)", () => {
     expect(env.signer_cert?.identity_id).toBe(A.identityId);
   });
 
+  it("a message read twice at the same moment opens both times", async () => {
+    const { alice, bob } = await setup();
+    await alice.dms.sendText("c1", "one");
+    await alice.dms.sendText("c1", "two");
+    // Two handles on one store, as an app that opens a conversation while it counts what is unread.
+    const other = bob.client.dms();
+    const reads = await Promise.all([bob.dms.messages("c1"), other.messages("c1"), bob.dms.messages("c1")]);
+    for (const read of reads) expect(texts(read)).toEqual(["one", "two"]);
+  });
+
   it("every device of both users reads and writes: a linked device joins the fan-out", async () => {
     const { hub, alice, bob, A, B } = await setup();
     await alice.dms.sendText("c1", "first");
@@ -359,6 +369,14 @@ describe("Dms (envelope v3)", () => {
     expect(odd({ event: { type: "rsvp", event_id: "e1", status: "forse" } })).toEqual({ content: "x" });
     expect(odd({ event: { type: "event", id: "e1", title: "t" } })).toEqual({ content: "x" });
     expect(odd({ poll: { type: "something_new" } })).toEqual({ content: "x" });
+  });
+
+  it("names the messages a device could not open, and drops a wrong shape", async () => {
+    const { alice, bob } = await setup();
+    await alice.dms.send("c1", { content: "I could not open a message", unreadable: ["m1", "m2"] });
+    expect((await bob.dms.messages("c1"))[0]!.content?.unreadable).toEqual(["m1", "m2"]);
+    const read = (unreadable: unknown) => decodeDmPlaintext(new TextEncoder().encode(JSON.stringify({ content: "x", unreadable })));
+    for (const odd of [[], [7], [""], "m1", Array(51).fill("m")]) expect(read(odd)).toEqual({ content: "x" });
   });
 
   it("carries a sticker with its bytes, and drops one whose hash or shape is wrong", async () => {

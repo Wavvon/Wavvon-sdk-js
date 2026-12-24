@@ -561,27 +561,31 @@ export class Dms {
 
   private async open(conv: string, row: Row, me: string, encrypted: boolean): Promise<DmPlaintext> {
     if (!encrypted) return { content: row.content ?? "", attachments: row.attachments?.length ? row.attachments : undefined };
-    const s = sharedFor(this.store);
-    const hit = s.plain.get(row.id) ?? (await this.stored(`own/${row.id}`)) ?? (await this.stored(`rx/${row.id}`));
+    const hit = await this.alreadyRead(row.id);
     if (hit) return hit;
-    let plain: DmPlaintext;
     try {
-      plain = await this.decrypt(conv, row, me);
+      return await this.decrypt(conv, row, me);
     } catch (e) {
       // Sent before this device was linked: the history handed over at pairing has it.
       const imported = await this.stored(`hist/${row.id}`);
       if (imported) return imported;
       throw e;
     }
-    s.plain.set(row.id, plain);
-    if (s.plain.size > PLAIN_CACHE) s.plain.delete(s.plain.keys().next().value as string);
-    // A ratchet message key is spent by its first read: keep the plaintext.
+  }
+
+  private async alreadyRead(id: string): Promise<DmPlaintext | undefined> {
+    return sharedFor(this.store).plain.get(id) ?? (await this.stored(`own/${id}`)) ?? (await this.stored(`rx/${id}`));
+  }
+
+  private async keepRead(id: string, plain: DmPlaintext): Promise<void> {
+    const { plain: cache } = sharedFor(this.store);
+    cache.set(id, plain);
+    if (cache.size > PLAIN_CACHE) cache.delete(cache.keys().next().value as string);
     try {
-      await this.store.set(`rx/${row.id}`, JSON.stringify(plain));
+      await this.store.set(`rx/${id}`, JSON.stringify(plain));
     } catch {
       // the in-memory copy still serves this run
     }
-    return plain;
   }
 
   private async decrypt(conv: string, row: Row, me: string): Promise<DmPlaintext> {
@@ -598,7 +602,6 @@ export class Dms {
     const sender = await this.senderDevice(row.sender, me, env);
     const slot = env.slots.find((x) => x.device_id === own.deviceId);
     if (!slot) throw new DmError("not_for_this_device");
-    const k = await this.locked(() => this.openSlot(conv, own.deviceId, env.sender_device_id, sender.dh, slot));
     let ct: Uint8Array, nonce: Uint8Array;
     try {
       ct = hexToBytes(env.body_ct_hex);
@@ -606,7 +609,16 @@ export class Dms {
     } catch {
       throw new DmError("malformed", "body hex");
     }
-    return decodeDmPlaintext(dmV3BodyOpen(k, nonce, conv, env.message_id, ct));
+    // A ratchet message key is spent by its first read, so the plaintext is
+    // kept before the lock goes: a second read at the same moment finds it.
+    return this.locked(async () => {
+      const read = await this.alreadyRead(row.id);
+      if (read) return read;
+      const k = await this.openSlot(conv, own.deviceId, env.sender_device_id, sender.dh, slot);
+      const plain = decodeDmPlaintext(dmV3BodyOpen(k, nonce, conv, env.message_id, ct));
+      await this.keepRead(row.id, plain);
+      return plain;
+    });
   }
 
   /** The sender's chain as pinned (refreshed through its device list), to check an envelope's cert against. */

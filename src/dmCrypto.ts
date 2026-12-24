@@ -84,7 +84,13 @@ export interface DmPlaintext {
   event?: DmEventMessage;
   /** A sticker; `content` still reads as a sentence. */
   sticker?: DmSticker;
+  /** Ids of messages of the other person that this device could not open, for
+   *  them to know; `content` still reads as a sentence. */
+  unreadable?: string[];
 }
+
+/** The most ids one `unreadable` names. */
+const UNREADABLE_MAX = 50;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -176,6 +182,7 @@ export function encodeDmPlaintext(p: DmPlaintext): Uint8Array {
   if (p.poll) body.poll = p.poll;
   if (p.event) body.event = p.event;
   if (p.sticker) body.sticker = p.sticker;
+  if (p.unreadable?.length) body.unreadable = p.unreadable;
   return utf8(JSON.stringify(body));
 }
 
@@ -196,6 +203,8 @@ export function decodeDmPlaintext(bytes: Uint8Array): DmPlaintext {
   if (event) out.event = event;
   const sticker = stickerOf(json.sticker);
   if (sticker) out.sticker = sticker;
+  const u: unknown = json.unreadable;
+  if (Array.isArray(u) && u.length >= 1 && u.length <= UNREADABLE_MAX && u.every(isId)) out.unreadable = u;
   return out;
 }
 

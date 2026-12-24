@@ -725,7 +725,9 @@ export class Devices {
 
     const list: DeviceList = { identityId, chain, devices: [...live.values()], detached: [...detached.values()], retired: [...retired], behindHubs };
     await this.pinDevices(list);
-    this.cache.set(identityId, { at: Date.now(), list });
+    // An empty list is about to change: someone who has just chosen a home hub publishes the first device there.
+    if (list.devices.length) this.cache.set(identityId, { at: Date.now(), list });
+    else this.cache.delete(identityId);
     if (identityId === this.ownIdentityOrUndefined()) await this.ownHousekeeping(list);
     return list;
   }

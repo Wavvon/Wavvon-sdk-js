@@ -119,7 +119,7 @@ function fakeHub(caps: string[] = CAPS) {
     }
     if (id && id[2] === "device-keys" && req.method === "GET") {
       if (failNext.listOf === id[1]) return new Response(null, { status: 503 });
-      if (!devices.has(id[1]!)) return new Response("unknown", { status: 404 });
+      if (!devices.has(id[1]!) && !chains.has(id[1]!)) return new Response("unknown", { status: 404 });
       return Response.json(list(id[1]!));
     }
     if (id && id[2] === "device-keys" && req.method === "PUT") {
@@ -310,6 +310,16 @@ describe("Dms (envelope v3)", () => {
     expect(((await bobPhone.dms.messages("c1"))[0]!.error as DmError).kind).toBe("not_for_this_device");
     expect(texts(await bob.dms.messages("c1"))).toEqual(["before", "after"]);
     expect(alice.events.some((e) => e.type === "devices_changed")).toBe(true);
+  });
+
+  it("does not keep an empty list: the first device is seen at once", async () => {
+    const hub = fakeHub();
+    const [alice, bob] = [party(hub, await account(hub)), party(hub, await account(hub))];
+    await alice.client.devices().start();
+    const { identityId } = bob.keys;
+    expect((await alice.client.devices().list(identityId)).devices).toHaveLength(0);
+    await bob.client.devices().start();
+    expect((await alice.client.devices().list(identityId)).devices).toHaveLength(1);
   });
 
   it("carries a guardian invitation and its acceptance both ways, and drops a guardian object it does not know", async () => {

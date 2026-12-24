@@ -162,10 +162,9 @@ export async function deleteSignedListing(
   const { listed_at } = (await current.json()) as { listed_at: string | number };
   const kind = path === "identities" ? "identity" : "client";
   const sig = signDirectoryMessage(identity, directoryDeleteMessage(kind, id, listed_at));
-  const headers: Record<string, string> = { "x-wavvon-signature": sig };
   // The chain the controller signs under, which may be newer than the listing's.
-  if (control?.length) headers["x-wavvon-control"] = base64url(utf8(JSON.stringify(control)));
-  const res = await send(url, { method: "DELETE", headers }, o);
+  const body = control?.length ? JSON.stringify({ control }) : undefined;
+  const res = await send(url, { method: "DELETE", headers: { "x-wavvon-signature": sig }, body }, o);
   return res.status !== 404;
 }
 

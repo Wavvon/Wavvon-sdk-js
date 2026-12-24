@@ -180,6 +180,51 @@ describe("pairing, both sides", () => {
     await expect(claimPairing(parsePairingCode(JSON.stringify(stale)), "x", { fetch: fetchImpl })).rejects.toBeInstanceOf(PairingError);
   });
 
+  it("calls a code out of date once the master saved its guardians", async () => {
+    const hub = fakeHub();
+    const { fetchImpl } = hub;
+    const keys = await master(hub);
+    const host = await createPairingOffer(keys, [HUB], { fetch: fetchImpl });
+    const next = keys.signPolicyTransfer([], []);
+    hub.state.chains.set(keys.identityId, [...keys.controlChain, next]);
+    await expect(claimPairing(parsePairingCode(host.code), "x", { fetch: fetchImpl })).rejects.toMatchObject({ kind: "expired" });
+    const forged = { ...parsePairingCode(host.code), pairing_token: "stolen" };
+    await expect(claimPairing(forged, "x", { fetch: fetchImpl })).rejects.toMatchObject({ kind: "wrong_identity" });
+  });
+
+  it("calls a code out of date when only one home hub has the newer chain", async () => {
+    const behind = "https://behind.example";
+    for (const hubs of [[HUB, behind], [behind, HUB]]) {
+      const hub = fakeHub();
+      const keys = await master(hub);
+      const old = [...keys.controlChain];
+      let newer = old;
+      const both = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        hub.state.chains.set(keys.identityId, url.startsWith(behind) ? old : newer);
+        return hub.fetchImpl(url.replace(behind, HUB), init);
+      }) as typeof fetch;
+      const host = await createPairingOffer(keys, hubs, { fetch: both });
+      newer = [...old, keys.signPolicyTransfer([], [])];
+      await expect(claimPairing(parsePairingCode(host.code), "x", { fetch: both })).rejects.toMatchObject({ kind: "expired" });
+    }
+  });
+
+  it("links a device approved after the master saved its guardians", async () => {
+    const hub = fakeHub();
+    const { fetchImpl } = hub;
+    const keys = await master(hub);
+    const host = await createPairingOffer(keys, [HUB], { fetch: fetchImpl });
+    const claimed = await claimPairing(parsePairingCode(host.code), "phone", { fetch: fetchImpl });
+    const seen = await awaitPairingClaim(host, { ...noWait, fetch: fetchImpl });
+    await keys.adoptChain([...keys.controlChain, keys.signPolicyTransfer([], [])]);
+    hub.state.chains.set(keys.identityId, [...keys.controlChain]);
+    await approvePairing(host, keys, seen, { fetch: fetchImpl });
+    const paired = await awaitPairingComplete(claimed, { ...noWait, fetch: fetchImpl });
+    expect(paired.keys.chain.sequence).toBe(1);
+    expect(paired.keys.isMaster).toBe(false);
+  });
+
   it("refuses an expired code and reports an unreachable hub", async () => {
     const hub = fakeHub();
     const keys = await master(hub);

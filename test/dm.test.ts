@@ -274,6 +274,16 @@ describe("Dms (envelope v3)", () => {
     expect(env.signer_cert?.identity_id).toBe(A.identityId);
   });
 
+  it("a message read twice at the same moment opens both times", async () => {
+    const { alice, bob } = await setup();
+    await alice.dms.sendText("c1", "one");
+    await alice.dms.sendText("c1", "two");
+    // Two handles on one store, as an app that opens a conversation while it counts what is unread.
+    const other = bob.client.dms();
+    const reads = await Promise.all([bob.dms.messages("c1"), other.messages("c1"), bob.dms.messages("c1")]);
+    for (const read of reads) expect(texts(read)).toEqual(["one", "two"]);
+  });
+
   it("every device of both users reads and writes: a linked device joins the fan-out", async () => {
     const { hub, alice, bob, A, B } = await setup();
     await alice.dms.sendText("c1", "first");

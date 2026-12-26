@@ -316,6 +316,17 @@ export class Dms {
       envelope.signature_hex = bytesToHex(
         id.sign(dmV3SigningBytes(envelope.conv_id, envelope.message_id, envelope.sender_device_id, envelope.body_nonce_hex, envelope.body_ct_hex, envelope.slots)),
       );
+      // A ratchet cannot read its own output: keep what we send, and before
+      // the hub is asked, since the answer may be what gets lost.
+      const own = `own/${messageId}`;
+      let stashed = true;
+      let isNew = false;
+      try {
+        isNew = !(await this.store.get(own));
+        await this.store.set(own, new TextDecoder().decode(encodeDmPlaintext(message)));
+      } catch {
+        stashed = false;
+      }
       const res = await this.client.rest.POST("/conversations/{conversation_id}/messages", {
         params: { path: { conversation_id: conv } },
         body: { encrypted_envelope: envelope, left_out_devices: leftOut } as never,
@@ -325,9 +336,13 @@ export class Dms {
         // openapi-fetch hands back a JSON error body already parsed.
         const body = typeof res.error === "string" ? res.error : JSON.stringify(res.error ?? "");
         // `message_id_taken` on a hub before 0.13.
-        if (!opts.id && body.includes("id_taken")) {
-          messageId = crypto.randomUUID();
-          continue;
+        if (body.includes("id_taken")) {
+          // The id is another message's: ours must not be read in its place.
+          if (isNew) await this.store.delete?.(own);
+          if (!opts.id) {
+            messageId = crypto.randomUUID();
+            continue;
+          }
         }
         let parsed: { error?: string; masters?: Record<string, WireList> } = {};
         try {
@@ -344,13 +359,6 @@ export class Dms {
       }
       if (!res.response.ok) throw new HubError(res.response.status, String(res.error ?? ""), res.response.headers);
       const m = JSON.parse(String(res.data)) as { id: string; created_at: number };
-      // A ratchet cannot read its own output: keep what we sent.
-      let stashed = true;
-      try {
-        await this.store.set(`own/${m.id}`, new TextDecoder().decode(encodeDmPlaintext(message)));
-      } catch {
-        stashed = false;
-      }
       return { id: m.id, createdAt: m.created_at, stashed, devices: envelope.slots.length };
     }
     throw new DmError("devices_changed", "the device lists kept changing while sending");

@@ -66,7 +66,7 @@ function fakeHub(caps: string[] = CAPS) {
   const retirements = new Map<string, DeviceKeyRetirement[]>();
   const posted: unknown[] = [];
   const revoked: unknown[] = [];
-  const failNext = { listOf: "", send: false };
+  const failNext = { listOf: "", send: false, answer: false };
   let n = 0;
   let members: string[] = [];
   const conv = () => ({ id: "c1", conv_type: "dm", members });
@@ -211,6 +211,7 @@ function fakeHub(caps: string[] = CAPS) {
         encrypted_envelope: env ?? null,
       };
       messages.push(m);
+      if (failNext.answer) return new Response(null, { status: 502 });
       return Response.json(m, { status: 201 });
     }
     if (path === "/conversations/c1/messages") return Response.json(messages);
@@ -426,6 +427,18 @@ describe("Dms (envelope v3)", () => {
     const fresh = party({ ...fakeHub(), fetchImpl: alice.client["opts"].fetch! } as Hub, A, alice.store);
     const after = (await fresh.dms.messages("c1"))[0]!;
     expect((after.error as DmError).kind).toBe("not_for_this_device");
+  });
+
+  it("a message whose answer was lost is still readable by the one who sent it", async () => {
+    const { hub, alice, bob } = await setup();
+    hub.failNext.answer = true;
+    await expect(alice.dms.send("c1", { content: "did it go?" })).rejects.toThrow();
+    hub.failNext.answer = false;
+    expect(texts(await alice.dms.messages("c1"))).toEqual(["did it go?"]);
+    // An id that belongs to somebody else's message does not show ours there.
+    const theirs = await bob.dms.sendText("c1", "from bob");
+    await expect(alice.dms.sendText("c1", "mine", { id: theirs.id })).rejects.toThrow();
+    expect(texts(await alice.dms.messages("c1"))).toEqual(["did it go?", "from bob"]);
   });
 
   it("history handed over at pairing renders the rows sealed before the device was linked", async () => {

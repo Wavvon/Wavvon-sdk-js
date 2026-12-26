@@ -178,7 +178,9 @@ function fakeHub(caps: string[] = CAPS) {
       if (failNext.send) return new Response(null, { status: 409 });
       const env = b.encrypted_envelope;
       if (env) {
-        if (messages.some((m) => m.id === env.message_id)) return new Response("message_id_taken", { status: 409 });
+        const stored = messages.find((m) => m.id === env.message_id);
+        if (stored && stored.sender !== who.canonical) return new Response("id_taken", { status: 409 });
+        if (stored) return Response.json(stored, { status: 201 });
         const ids = new Set<string>([who.canonical, ...members.filter((m) => devices.has(m))]);
         const out: Record<string, unknown> = {};
         let missing = false;
@@ -273,6 +275,20 @@ describe("Dms (envelope v3)", () => {
     expect(env.slots).toHaveLength(1);
     expect(env.sender_pubkey).toBe(A.identityId);
     expect(env.signer_cert?.identity_id).toBe(A.identityId);
+  });
+
+  it("sent again under the caller's id, a message is stored once; an id that is someone else's is refused", async () => {
+    const { hub, alice, bob } = await setup();
+    const id = crypto.randomUUID();
+    const first = await alice.dms.sendText("c1", "one", { id });
+    const again = await alice.dms.sendText("c1", "one", { id });
+    expect(first.id).toBe(id);
+    expect(again).toMatchObject({ id, createdAt: first.createdAt });
+    expect(hub.messages).toHaveLength(1);
+    expect(texts(await bob.dms.messages("c1"))).toEqual(["one"]);
+    await alice.dms.sendText("c1", "two");
+    expect(texts(await bob.dms.messages("c1"))).toEqual(["one", "two"]);
+    await expect(bob.dms.sendText("c1", "mine", { id })).rejects.toMatchObject({ status: 409 });
   });
 
   it("a refusal with an empty body is the hub's refusal, not a crash", async () => {

@@ -369,7 +369,7 @@ export {
   uploadHistory,
   type HistoryMessage,
 } from "./history.js";
-export { Dms, type Conversation, type DmMessage, type DmStore, type DmsOptions, type MessagesPage, type Sent } from "./dm.js";
+export { Dms, type Conversation, type DmMessage, type DmStore, type DmsOptions, type MessagesPage, type SendOptions, type Sent } from "./dm.js";
 export {
   decodeDmPlaintext,
   deriveNonce,

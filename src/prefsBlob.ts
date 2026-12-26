@@ -2,7 +2,7 @@ import { gcm } from "@noble/ciphers/aes.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { SubkeyCert } from "./auth.js";
 import { bytesToHex, concatBytes, hexToBytes, u64le, utf8, writeStr } from "./bytes.js";
-import { signHex, verifySig, type ControlChain, type Signer } from "./control.js";
+import { signHex, subkeyCertSigningBytesV2, verifySig, type ControlChain, type Signer } from "./control.js";
 import { HubError, HubUnavailableError } from "./errors.js";
 import { fromEveryHub, hubCall, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import { toEveryHub } from "./devices.js";
@@ -74,6 +74,23 @@ export function verifyPrefsBlob(blob: SignedPrefsBlob, chain: ControlChain): boo
   }
 }
 
+/**
+ * A blob a device of this identity really signed, whose era has since ended (a
+ * recovery, or a transfer that did not carry the device). `verifyPrefsBlob`
+ * refuses it, but the hub still counts its version. False for a live one.
+ */
+export function isEndedEraPrefsBlob(blob: SignedPrefsBlob, chain: ControlChain): boolean {
+  try {
+    const cert = blob.signer_cert;
+    if (blob.identity_id !== chain.identityId || cert?.identity_id !== blob.identity_id || cert.subkey_pubkey !== blob.signer_pubkey) return false;
+    if (chain.isLiveSubkey(cert.control_seq, cert.subkey_pubkey)) return false;
+    if (!chain.verifyControllerSignature(cert.control_seq, subkeyCertSigningBytesV2(cert), cert.signature)) return false;
+    return verifySig(blob.signer_pubkey, prefsBlobSigningBytes(blob.identity_id, blob.blob_version, hexToBytes(blob.ciphertext_hex), blob.signer_pubkey), blob.signature);
+  } catch {
+    return false;
+  }
+}
+
 /** Ciphertext hex: nonce[12] || AES-256-GCM(ciphertext + tag), the layout the desktop's prefs_blob.rs reads. */
 export function encryptPrefsBlob(contents: PrefsBlobContents, blobKey: Uint8Array): string {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -123,6 +140,8 @@ export class PrefsBlobSync {
   readonly identityId: string;
   private readonly key: Uint8Array;
   private version = 0;
+  /** The highest version of an ended era: the hub refuses anything not above it. */
+  private endedVersion = 0;
   private base: PrefsBlobContents = { blocked_users: [], voice_settings: {} };
 
   constructor(private readonly opts: PrefsBlobSyncOptions) {
@@ -141,13 +160,16 @@ export class PrefsBlobSync {
   /**
    * The highest-versioned blob any target holds, decrypted. A blob whose
    * signature does not verify, or that does not open, is skipped: the hub is
-   * not trusted to hold it faithfully. A hub that cannot be read (unreachable,
+   * not trusted to hold it faithfully. One of an ended era counts for its
+   * version, and for its contents when no live one is found and it opens:
+   * after a recovery the key is new and it does not. A hub that cannot be read (unreachable,
    * or refusing) is skipped, but `null` needs at least one target to have
    * answered: when none did, this throws `HubUnavailableError`, so "no blob
    * anywhere" is never concluded from an outage.
    */
   async pull(): Promise<PrefsSnapshot | null> {
     let best: PrefsSnapshot | null = null;
+    let ended: PrefsSnapshot | null = null;
     let answered = false;
     let lastError: unknown;
     for (const answer of await fromEveryHub(this.opts.targets, (hub) => getPrefsBlob(hub, this.identityId, this.opts))) {
@@ -157,10 +179,18 @@ export class PrefsBlobSync {
       }
       const blob = answer.value;
       answered = true;
-      if (!blob || blob.identity_id !== this.identityId || !verifyPrefsBlob(blob, this.opts.keys.chain)) continue;
-      if (best && blob.blob_version <= best.version) continue;
+      if (!blob || blob.identity_id !== this.identityId) continue;
+      const live = verifyPrefsBlob(blob, this.opts.keys.chain);
+      if (!live) {
+        if (!isEndedEraPrefsBlob(blob, this.opts.keys.chain)) continue;
+        this.endedVersion = Math.max(this.endedVersion, blob.blob_version);
+      }
+      const known = live ? best : ended;
+      if (known && blob.blob_version <= known.version) continue;
       try {
-        best = { version: blob.blob_version, contents: decryptPrefsBlob(blob.ciphertext_hex, this.key) };
+        const opened = { version: blob.blob_version, contents: decryptPrefsBlob(blob.ciphertext_hex, this.key) };
+        if (live) best = opened;
+        else ended = opened;
       } catch {
         continue;
       }
@@ -169,6 +199,7 @@ export class PrefsBlobSync {
       const status = lastError instanceof HubUnavailableError ? lastError.lastStatus : lastError instanceof HubError ? lastError.status : undefined;
       throw new HubUnavailableError("no prefs blob target answered", status, { cause: lastError });
     }
+    best ??= ended;
     if (best && best.version >= this.version) {
       this.version = best.version;
       this.base = best.contents;
@@ -184,7 +215,7 @@ export class PrefsBlobSync {
    */
   async push(patch: Partial<PrefsBlobContents>): Promise<boolean> {
     const contents: PrefsBlobContents = { ...this.base, ...patch };
-    const version = this.version + 1;
+    const version = Math.max(this.version, this.endedVersion) + 1;
     const keys = this.opts.keys;
     const blob = buildPrefsBlob(keys.deviceSigner, keys.subkeyCert, version, encryptPrefsBlob(contents, this.key));
     // unreachable, or another device won the race: pull() below sorts out which

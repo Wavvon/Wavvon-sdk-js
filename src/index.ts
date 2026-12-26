@@ -305,6 +305,7 @@ export {
   getPrefsBlob,
   prefsBlobSigningBytes,
   putPrefsBlob,
+  isEndedEraPrefsBlob,
   verifyPrefsBlob,
   type PrefsBlobContents,
   type PrefsBlobSyncOptions,

@@ -10,6 +10,7 @@ import {
   buildSubkeyCert,
   decryptPrefsBlob,
   encryptPrefsBlob,
+  buildTransferRecord,
   generateSubkeySeed,
   getHomeHubDesignation,
   homeHubListSigningBytes,
@@ -186,6 +187,46 @@ describe("PrefsBlobSync", () => {
     expect(await stale.push({ settings: { a: "b" } })).toBe(true);
     expect(blobs.get(A)!.blob_version).toBe(3);
     expect(stale.contents.voice_settings).toEqual({ vad: 2 });
+  });
+
+  it("writes above a blob of an ended era, keeping its contents only when its key still opens it", async () => {
+    const { blobs, fetchImpl } = fakeHubs([A]);
+    const { keys, phone } = await account();
+    const old = new PrefsBlobSync({ keys: phone, targets: [A], fetch: fetchImpl });
+    for (const theme of ["a", "b", "c"]) await old.push({ settings: { theme } });
+    const stored = blobs.get(A)!;
+    const controllerSeed = generateSubkeySeed();
+    const subkeySeed = generateSubkeySeed();
+    const subkey = publicKeyOfSeed(subkeySeed);
+    const head = buildTransferRecord({
+      prev: keys.chain.head,
+      outgoing: seedSigner(keys.toJSON().controller_seed_hex!),
+      newControllerPubkey: publicKeyOfSeed(controllerSeed),
+      newSubkey: subkey,
+      carriedSubkeys: [keys.publicKey, subkey],
+      carriedRecords: [],
+      issuedAt: 5,
+    });
+    const next = await IdentityKeys.fromRecovery({ controllerSeed, subkeySeed, control: [...keys.controlChain, head], deviceLabel: "new" });
+    expect(verifyPrefsBlob(stored, next.chain)).toBe(false);
+
+    const fresh = new PrefsBlobSync({ keys: next, targets: [A], fetch: fetchImpl });
+    expect(await fresh.pull()).toBeNull();
+    expect(await fresh.push({ settings: { theme: "new" } })).toBe(true);
+    expect(blobs.get(A)!.blob_version).toBe(4);
+    expect((await fresh.pull())?.contents.settings).toEqual({ theme: "new" });
+
+    blobs.set(A, stored);
+    const sameKey = new PrefsBlobSync({ keys: next, blobKey: keys.blobKey!, targets: [A], fetch: fetchImpl });
+    expect((await sameKey.pull())?.contents.settings).toEqual({ theme: "c" });
+
+    // A version nobody signed must not push the counter up.
+    blobs.set(A, { ...stored, blob_version: 900 });
+    const forged = new PrefsBlobSync({ keys: next, targets: [A], fetch: fetchImpl });
+    expect(await forged.pull()).toBeNull();
+    blobs.delete(A);
+    expect(await forged.push({})).toBe(true);
+    expect(blobs.get(A)!.blob_version).toBe(1);
   });
 
   it("skips a blob signed by a device of another identity and one the hub tampered with", async () => {

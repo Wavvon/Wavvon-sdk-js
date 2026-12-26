@@ -51,7 +51,8 @@ import {
 import { parsePasskeyDatum, type PasskeyCredential } from "./webauthn.js";
 
 const now = () => Math.floor(Date.now() / 1000);
-const trim = (u: string) => u.replace(/\/+$/, "");
+/** One spelling per hub: scheme and host in lower case, no slash at the end. */
+const trim = (u: string) => u.trim().replace(/\/+$/, "").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, (origin) => origin.toLowerCase());
 const random32 = () => crypto.getRandomValues(new Uint8Array(32));
 
 // ---- reading ----

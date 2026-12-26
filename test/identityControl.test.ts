@@ -421,6 +421,8 @@ describe("recovery by guardians", () => {
     const { keys } = await guardedIdentity(hubs);
     expect((await startRecovery(keys.identityId, [HUB_B], http)).state.running_hub_url).toBe(HUB_B);
     expect((await startRecovery(keys.identityId, [HUB_A], http)).state.running_hub_url).toBe(HUB_A);
+    // Typed by hand: the case of scheme and host does not matter.
+    expect((await startRecovery(keys.identityId, [HUB_B.toUpperCase() + "/"], http)).state.running_hub_url).toBe(HUB_B);
   });
 
   it("an attempt that replaces another is signed by the same keys", async () => {

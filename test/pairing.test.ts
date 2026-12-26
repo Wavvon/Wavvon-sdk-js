@@ -5,6 +5,7 @@ import {
   NotMasterError,
   PairingError,
   approvePairing,
+  refusePairing,
   awaitPairingClaim,
   awaitPairingComplete,
   claimPairing,
@@ -31,6 +32,7 @@ function fakeHub() {
     complete: undefined as { cert: SubkeyCert; wrapped_blob_key_hex: string; wrapped_history_key_hex?: string; history_sha256?: string } | undefined,
     history: new Map<string, Uint8Array>(),
     tamper: false,
+    refused: false,
     revocations: [] as unknown[],
     posted: [] as { path: string; body: unknown }[],
     chains: new Map<string, ControlRecord[]>(),
@@ -67,8 +69,12 @@ function fakeHub() {
       state.complete = body;
       return new Response(null, { status: 204 });
     }
+    if (path === "/identity/pairing/refuse") {
+      state.refused = body.pairing_token === state.offer?.pairing_token;
+      return new Response(null, { status: state.refused ? 200 : 404 });
+    }
     if (path.startsWith("/identity/pairing/status/")) {
-      const s: PairingStatus = state.complete
+      const s: PairingStatus = state.refused ? { state: "refused" } : state.complete
         ? { state: "complete", ...state.complete }
         : state.claim
           ? { state: "claimed", subkey_pubkey: state.claim.subkey_pubkey, device_label: state.claim.device_label }
@@ -146,6 +152,16 @@ describe("pairing, both sides", () => {
     expect(paired.keys.subkeyCert).toEqual(paired.cert);
     expect((await IdentityKeys.load(JSON.parse(JSON.stringify(paired.keys.toJSON())))).publicKey).toBe(claimed.subkeyPubkey);
     expect(state.posted.map((p) => p.path)).toEqual(["/identity/pairing/offer", "/identity/pairing/claim", "/identity/pairing/complete"]);
+  });
+
+  it("tells a device the master turned down", async () => {
+    const hub = fakeHub();
+    const { fetchImpl } = hub;
+    const host = await createPairingOffer(await master(hub), [HUB], { fetch: fetchImpl });
+    const claimed = await claimPairing(parsePairingCode(host.code), "phone", { fetch: fetchImpl });
+    await awaitPairingClaim(host, { ...noWait, fetch: fetchImpl });
+    await refusePairing(host, { fetch: fetchImpl });
+    await expect(awaitPairingComplete(claimed, { ...noWait, fetch: fetchImpl })).rejects.toMatchObject({ kind: "refused" });
   });
 
   it("only the master links, never a program identity, and never without a home hub", async () => {

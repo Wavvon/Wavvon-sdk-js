@@ -321,7 +321,7 @@ export class Dms {
         }
         let parsed: { error?: string; masters?: Record<string, WireList> } = {};
         try {
-          parsed = (typeof res.error === "string" ? JSON.parse(res.error) : res.error) as typeof parsed;
+          parsed = ((typeof res.error === "string" ? JSON.parse(res.error) : res.error) ?? {}) as typeof parsed;
         } catch {
           // not the devices_changed shape
         }

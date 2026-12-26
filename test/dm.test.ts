@@ -66,7 +66,7 @@ function fakeHub(caps: string[] = CAPS) {
   const retirements = new Map<string, DeviceKeyRetirement[]>();
   const posted: unknown[] = [];
   const revoked: unknown[] = [];
-  const failNext = { listOf: "" };
+  const failNext = { listOf: "", send: false };
   let n = 0;
   let members: string[] = [];
   const conv = () => ({ id: "c1", conv_type: "dm", members });
@@ -175,6 +175,7 @@ function fakeHub(caps: string[] = CAPS) {
     if (path === "/conversations/c1/messages" && req.method === "POST") {
       const b = (await req.json()) as { encrypted_envelope?: DmEnvelopeV3; content?: string; left_out_devices?: string[] };
       posted.push(b);
+      if (failNext.send) return new Response(null, { status: 409 });
       const env = b.encrypted_envelope;
       if (env) {
         if (messages.some((m) => m.id === env.message_id)) return new Response("message_id_taken", { status: 409 });
@@ -272,6 +273,12 @@ describe("Dms (envelope v3)", () => {
     expect(env.slots).toHaveLength(1);
     expect(env.sender_pubkey).toBe(A.identityId);
     expect(env.signer_cert?.identity_id).toBe(A.identityId);
+  });
+
+  it("a refusal with an empty body is the hub's refusal, not a crash", async () => {
+    const { hub, alice } = await setup();
+    hub.failNext.send = true;
+    await expect(alice.dms.sendText("c1", "one")).rejects.toMatchObject({ status: 409 });
   });
 
   it("a message read twice at the same moment opens both times", async () => {

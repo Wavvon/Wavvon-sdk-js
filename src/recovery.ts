@@ -51,7 +51,8 @@ import {
 import { parsePasskeyDatum, type PasskeyCredential } from "./webauthn.js";
 
 const now = () => Math.floor(Date.now() / 1000);
-const trim = (u: string) => u.replace(/\/+$/, "");
+/** One spelling per hub: scheme and host in lower case, no slash at the end. */
+const trim = (u: string) => u.trim().replace(/\/+$/, "").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, (origin) => origin.toLowerCase());
 const random32 = () => crypto.getRandomValues(new Uint8Array(32));
 
 // ---- reading ----
@@ -331,7 +332,12 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
   const controller = seedSigner(controllerSeed);
   const subkey = seedSigner(subkeySeed);
   const label = opts.deviceLabel ?? "";
-  const candidates = opts.runningHub ? [policy.home_hubs.find((h) => trim(h.url) === trim(opts.runningHub!)) ?? { url: trim(opts.runningHub), hub_pubkey: "" }] : policy.home_hubs;
+  // The hub the user went to comes first (identity-recovery-flow.md §1).
+  const rank = (url: string) => {
+    const at = where.indexOf(trim(url));
+    return at < 0 ? where.length : at;
+  };
+  const candidates = opts.runningHub ? [policy.home_hubs.find((h) => trim(h.url) === trim(opts.runningHub!)) ?? { url: trim(opts.runningHub), hub_pubkey: "" }] : [...policy.home_hubs].sort((a, b) => rank(a.url) - rank(b.url));
   // The request opens at one hub: try those that answer first, so a home hub
   // that is down is not the one waited on.
   const up = await fromEveryHub(

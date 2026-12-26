@@ -222,6 +222,7 @@ export {
   postPairingClaim,
   postPairingComplete,
   postPairingOffer,
+  refusePairing,
   type ApprovePairingOptions,
   type ClaimedPairing,
   type CreatePairingOfferOptions,

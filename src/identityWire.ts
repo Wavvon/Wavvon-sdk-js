@@ -55,6 +55,7 @@ export type PairingStatus =
       wrapped_history_key_hex?: string | null;
       history_sha256?: string | null;
     }
+  | { state: "refused" }
   | { state: "expired" };
 
 export interface BuildSubkeyCertOptions {

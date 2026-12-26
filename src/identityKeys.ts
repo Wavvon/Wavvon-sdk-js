@@ -153,9 +153,10 @@ export class IdentityKeys implements Identity {
   }
 
   /**
-   * Loads a key file: the chain is verified, the cert must name the subkey and
-   * be live at the head, and a controller key that is not the head's is
-   * dropped. Throws on anything else.
+   * Loads a key file: the chain is verified, the cert must name the subkey,
+   * and a controller key that is not the head's is dropped. Throws on anything
+   * else. A device a recovery or a transfer has since cut off still loads, so
+   * the app can say so: `chain.verifyCert(subkeyCert)` is false for it.
    */
   static async load(file: IdentityKeyFile | string): Promise<IdentityKeys> {
     const f = (typeof file === "string" ? JSON.parse(file) : file) as IdentityKeyFile;
@@ -172,7 +173,9 @@ export class IdentityKeys implements Identity {
         blob: f.blob_key_hex ? hexToBytes(f.blob_key_hex) : undefined,
       },
     );
-    if (f.cert.subkey_pubkey !== keys.publicKey || !chain.verifyCert(f.cert)) {
+    // A recovery may have replaced the very record the cert was signed under.
+    const linkedOnce = () => chain.upTo(f.cert.control_seq).verifyCert(f.cert) || chain.records.some((r) => r.kind === "recovery");
+    if (f.cert.subkey_pubkey !== keys.publicKey || f.cert.identity_id !== f.identity_id || !(chain.verifyCert(f.cert) || linkedOnce())) {
       throw new ControlChainError("the cert does not link this device's subkey under the chain's head");
     }
     if (keys.controllerSeed && seedSigner(keys.controllerSeed).publicKey !== chain.headController) keys.dropController();

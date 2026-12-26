@@ -155,7 +155,8 @@ export type KnownEvent =
       public_key: string;
     }
   | { type: "member_online"; public_key: string }
-  | { type: "member_offline"; public_key: string }
+  /** `left`: no longer a member (left, kicked or banned). */
+  | { type: "member_offline"; public_key: string; left?: boolean }
   | {
       type: "member_updated";
       public_key: string;

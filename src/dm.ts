@@ -81,6 +81,15 @@ export interface Sent {
   devices: number;
 }
 
+export interface SendOptions {
+  /**
+   * The message's id, a UUID the caller made. Keep it for every attempt at the
+   * same message: the hub stores it once and answers a repeat with what is
+   * stored. Absent: a new one for each call.
+   */
+  id?: string;
+}
+
 export interface MessagesPage {
   /** 1..=100, the hub's default when unset. */
   limit?: number;
@@ -274,8 +283,8 @@ export class Dms {
 
   // ---- send ----
 
-  sendText(conv: string, text: string): Promise<Sent> {
-    return this.send(conv, { content: text });
+  sendText(conv: string, text: string, opts: SendOptions = {}): Promise<Sent> {
+    return this.send(conv, { content: text }, opts);
   }
 
   /**
@@ -287,7 +296,7 @@ export class Dms {
    * `RecipientHasNoDevicesError`, `IdentityConflictError` or a hub error rather
    * than ever sending in the clear.
    */
-  async send(conv: string, message: DmPlaintext): Promise<Sent> {
+  async send(conv: string, message: DmPlaintext, opts: SendOptions = {}): Promise<Sent> {
     await this.client.requireCapability("dms.devices");
     await this.devices.ensurePublished();
     const me = await this.me();
@@ -297,7 +306,7 @@ export class Dms {
     await this.dropLegacy(conv);
     const id = this.client.identity;
     const cert = this.devices.ownCert();
-    let messageId = crypto.randomUUID();
+    let messageId: string = opts.id ?? crypto.randomUUID();
     let fresh = false;
     for (let attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
       const mine = await this.devices.list(this.devices.ownIdentity, { fresh });
@@ -315,7 +324,8 @@ export class Dms {
       if (res.response.status === 409) {
         // openapi-fetch hands back a JSON error body already parsed.
         const body = typeof res.error === "string" ? res.error : JSON.stringify(res.error ?? "");
-        if (body.includes("message_id_taken")) {
+        // `message_id_taken` on a hub before 0.13.
+        if (!opts.id && body.includes("id_taken")) {
           messageId = crypto.randomUUID();
           continue;
         }
@@ -410,7 +420,7 @@ export class Dms {
    * than the canonical one sends its cert where the hub takes it, and
    * otherwise sends unsigned (a recipient on another hub refuses that).
    */
-  async sendPlaintext(conv: string, content: string, attachments?: Attachment[]): Promise<Sent> {
+  async sendPlaintext(conv: string, content: string, attachments?: Attachment[], opts: SendOptions = {}): Promise<Sent> {
     const me = await this.me();
     const c = await this.conversation(conv);
     const id = this.client.identity;
@@ -418,10 +428,10 @@ export class Dms {
     const asSelf = id.publicKey === me;
     const cert = id.subkeyCert;
     const certOk = !asSelf && !!cert && (await this.client.hasCapability(PLAINTEXT_SIGNER_CERT_CAP));
-    const messageId = v2 ? crypto.randomUUID() : undefined;
+    const messageId = opts.id ?? crypto.randomUUID();
     const createdAt = v2 ? Math.floor(Date.now() / 1000) : undefined;
     const signed = v2
-      ? federatedPlaintextDmV2SigningBytes(conv, c.conv_type, content, messageId!, createdAt!, c.members)
+      ? federatedPlaintextDmV2SigningBytes(conv, c.conv_type, content, messageId, createdAt!, c.members)
       : federatedPlaintextDmSigningBytes(conv, c.conv_type, content);
     const signature = asSelf || certOk ? bytesToHex(id.sign(signed)) : undefined;
     const res = await this.client.rest.POST("/conversations/{conversation_id}/messages", {
@@ -431,7 +441,8 @@ export class Dms {
         attachments,
         plaintext_signature: signature,
         plaintext_signer_cert: certOk ? cert : undefined,
-        ...(signature && v2 ? { message_id: messageId, created_at: createdAt } : {}),
+        message_id: messageId,
+        ...(signature && v2 ? { created_at: createdAt } : {}),
       } as never,
     });
     if (!res.response.ok) throw new HubError(res.response.status, JSON.stringify(res.error ?? ""), res.response.headers);

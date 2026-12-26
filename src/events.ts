@@ -145,6 +145,8 @@ export type KnownEvent =
       opened_at: number;
     }
   | { type: "forum_event"; channel_id: string; event: Record<string, unknown> }
+  /** The card message stays, with no poll to show. */
+  | { type: "poll_deleted"; channel_id: string; poll_id: string }
   | { type: "poll_vote_updated"; channel_id: string; poll_id: string; totals: Record<string, number> }
   | {
       type: "soundboard_played";
@@ -291,6 +293,7 @@ const KNOWN_TYPES = new Set<string>([
   "recovery_approval_requested",
   "recovery_admin_decision_needed",
   "forum_event",
+  "poll_deleted",
   "poll_vote_updated",
   "soundboard_played",
   "member_online",

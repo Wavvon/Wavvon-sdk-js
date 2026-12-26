@@ -32,6 +32,7 @@ const fixtures: Record<string, object> = {
   dm_typing: { conversation_id: "d1", sender: pk, sender_name: "Ann", typing: false },
   dm_member_changed: { conversation_id: "d1", added: [pk], removed: [] },
   forum_event: { channel_id: "c1", event: { type: "post_created", channel_id: "c1", post_id: "p1" } },
+  poll_deleted: { channel_id: "c1", poll_id: "p" },
   poll_vote_updated: { channel_id: "c1", poll_id: "p", totals: { a: 2, b: 0 } },
   soundboard_played: { channel_id: "c1", clip_id: "k", clip_name: "boom", emoji: null, public_key: pk },
   member_online: { public_key: pk },

@@ -135,6 +135,17 @@ describe("transfer", () => {
     expect((await IdentityKeys.load(phone.toJSON())).isMaster).toBe(true);
   });
 
+  it("a device the transfer left out still opens its keys, and the chain says it is cut off", async () => {
+    const master = await IdentityKeys.create();
+    const phone = await linked(master);
+    const tablet = await linked(master, "tablet");
+    const record = master.signTransfer(phone.offerControllerCandidate(), [phone.publicKey], []);
+    await tablet.adoptChain([...master.controlChain, record]);
+    const reopened = await IdentityKeys.load(JSON.stringify(tablet.toJSON()));
+    expect(reopened.chain.sequence).toBe(1);
+    expect(reopened.chain.verifyCert(reopened.subkeyCert)).toBe(false);
+  });
+
   it("refuses a candidate made against another head, and a chain that goes back", async () => {
     const master = await IdentityKeys.create();
     const phone = await linked(master);
@@ -402,6 +413,14 @@ describe("recovery by guardians", () => {
     await anchorRecoveryPolicy(keys, sign(), [HUB_A], opts);
     expect(keys.isMaster).toBe(true);
     expect(hubs.chain.length).toBe(length + 2);
+  });
+
+  it("runs on the hub the user went to, not the first of the policy", async () => {
+    const hubs = recoveryHubs();
+    const http = { fetch: hubs.fetchImpl, retry: fast };
+    const { keys } = await guardedIdentity(hubs);
+    expect((await startRecovery(keys.identityId, [HUB_B], http)).state.running_hub_url).toBe(HUB_B);
+    expect((await startRecovery(keys.identityId, [HUB_A], http)).state.running_hub_url).toBe(HUB_A);
   });
 
   it("an attempt that replaces another is signed by the same keys", async () => {

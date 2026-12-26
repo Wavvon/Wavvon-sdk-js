@@ -25,7 +25,7 @@ import { downloadHistory, openHistory, sealHistory, uploadHistory, type HistoryM
 // calls go to an explicit hub and carry no session: the offer and the claim
 // carry their own signatures and the token gates the rest.
 
-export type PairingErrorKind = "invalid_code" | "expired" | "unreachable" | "wrong_identity" | "timeout" | "aborted";
+export type PairingErrorKind = "invalid_code" | "expired" | "refused" | "unreachable" | "wrong_identity" | "timeout" | "aborted";
 
 export class PairingError extends WavvonError {
   override name = "PairingError";
@@ -78,7 +78,7 @@ async function pollStatus(
       // "not now" is not an answer: keep polling until the offer lapses
       if (!(e instanceof HubUnavailableError)) throw e;
     }
-    if (status?.state === "expired") throw new PairingError("expired");
+    if (status?.state === "expired" || status?.state === "refused") throw new PairingError(status.state);
     if (status && done(status)) return status;
     if (Date.now() >= deadline) throw new PairingError("timeout");
     await sleep(opts.intervalMs ?? 2000);
@@ -101,7 +101,7 @@ async function pollStatusAny(
       if (!poll.ok && !(poll.error instanceof HubUnavailableError)) continue;
       const hubUrl = poll.hubUrl;
       const status = poll.ok ? poll.value : undefined;
-      if (status?.state === "expired") throw new PairingError("expired");
+      if (status?.state === "expired" || status?.state === "refused") throw new PairingError(status.state);
       if (status && done(status)) return { hubUrl, status };
     }
     if (Date.now() >= deadline) throw new PairingError("timeout");
@@ -229,6 +229,17 @@ export async function approvePairing(
     opts,
   );
   return cert;
+}
+
+/**
+ * Master, instead of step 3, when the fingerprints do not match or the device
+ * is not wanted: ends the offer on every home hub that took it, so the new
+ * device stops waiting (`PairingError("refused")`). A hub older than this
+ * answers 404 and the new device waits until the offer expires.
+ */
+export async function refusePairing(host: PairingHost, opts?: HubCallOptions): Promise<void> {
+  const hubs = host.hubs?.length ? host.hubs : [host.hubUrl];
+  await toEveryHub(hubs, (hub) => hubCall(hub, "/identity/pairing/refuse", { method: "POST", body: { pairing_token: host.offer.pairing_token } }, opts));
 }
 
 // --- New device ---

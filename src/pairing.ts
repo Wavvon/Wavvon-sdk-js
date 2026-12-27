@@ -4,10 +4,10 @@ import { bytesToHex, seedBytes } from "./bytes.js";
 import { compareChains, controlRecordHash, isPubkeyHex, type ControlChain } from "./control.js";
 import { getControlChain } from "./controlRest.js";
 import { toEveryHub } from "./devices.js";
-import { WavvonError, HubUnavailableError } from "./errors.js";
+import { HubError, WavvonError, HubUnavailableError } from "./errors.js";
 import { NoHomeHubError } from "./identityControl.js";
 import { deviceFingerprint } from "./fingerprint.js";
-import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { fromEveryHub, hubCall, hubNow, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import { IdentityKeys } from "./identityKeys.js";
 import {
   buildPairingClaim,
@@ -133,6 +133,7 @@ export interface PairingHost {
 export interface CreatePairingOfferOptions extends HubCallOptions {
   /** Seconds the offer lives. Default 300. */
   ttlSeconds?: number;
+  /** When it was issued, unix seconds. Default: the clock of the first home hub that answers. */
   now?: number;
   token?: string;
 }
@@ -150,7 +151,7 @@ export async function createPairingOffer(
 ): Promise<PairingHost> {
   const hubs = homeHubs.map((h) => hubUrlOf(h));
   if (!hubs.length) throw new NoHomeHubError();
-  const issuedAt = opts.now ?? Math.floor(Date.now() / 1000);
+  const issuedAt = opts.now ?? (await firstHubNow(hubs, opts));
   const offer = keys.signPairingOffer({
     homeHubs: hubs,
     pairingToken: opts.token ?? generatePairingToken(),
@@ -160,6 +161,13 @@ export async function createPairingOffer(
   const out = await toEveryHub(hubs, (hub) => postPairingOffer(hub, offer, opts));
   if (!out.accepted.length) throw out.failed[0]?.error ?? new PairingError("unreachable");
   return { offer, code: JSON.stringify(offer), hubUrl: out.accepted[0]!, hubs: out.accepted };
+}
+
+async function firstHubNow(hubs: readonly string[], opts: HubCallOptions): Promise<number> {
+  const answers = await fromEveryHub(hubs, (hub) => hubNow(hub, opts));
+  for (const a of answers) if (a.ok) return a.value;
+  const [first] = answers;
+  throw first && !first.ok ? first.error : new PairingError("unreachable");
 }
 
 export interface PairingClaimInfo {
@@ -245,11 +253,11 @@ export async function refusePairing(host: PairingHost, opts?: HubCallOptions): P
 // --- New device ---
 
 /**
- * Reads a pairing code: JSON of the right shape, not expired. Throws
- * `PairingError`. The signature is checked by `claimPairing` against the
- * identity's chain, which it reads first.
+ * Reads a pairing code: JSON of the right shape. Throws `PairingError`. The
+ * signature is checked by `claimPairing` against the identity's chain, which
+ * it reads first; whether the code has expired is for the hub to say there.
  */
-export function parsePairingCode(code: string, now = Date.now()): PairingOffer {
+export function parsePairingCode(code: string): PairingOffer {
   let offer: PairingOffer;
   try {
     offer = JSON.parse(code.trim()) as PairingOffer;
@@ -266,7 +274,6 @@ export function parsePairingCode(code: string, now = Date.now()): PairingOffer {
   } catch {
     throw new PairingError("invalid_code");
   }
-  if (offer.expires_at * 1000 <= now) throw new PairingError("expired");
   return offer;
 }
 
@@ -301,7 +308,7 @@ export interface ClaimedPairing {
  * hostile or down hub does not block pairing). Throws
  * `PairingError("wrong_identity")` when no hub serves a chain the offer
  * verifies under, `PairingError("expired")` when any hub shows the chain moved on
- * since the offer (the master makes a new one), `PairingError("unreachable")` when none
+ * since the offer (the master makes a new one) or no hub that verifies it holds it any more, `PairingError("unreachable")` when none
  * answers.
  */
 export async function claimPairing(
@@ -314,6 +321,7 @@ export async function claimPairing(
   const label = deviceLabel.trim() || "New device";
   const claim = buildPairingClaim(seed, offer.pairing_token, subkeyPubkey, label);
   let mismatch = false;
+  let gone = false;
   const chains = await fromEveryHub(offer.home_hubs, (hubUrl) => getControlChain(hubUrl, offer.identity_id, opts));
   // One hub showing the newer chain settles it: the master no longer takes this
   // code, even where a hub that is behind still would.
@@ -328,12 +336,13 @@ export async function claimPairing(
     }
     try {
       await postPairingClaim(hubUrl, claim, opts);
-    } catch {
+    } catch (e) {
+      gone ||= e instanceof HubError && (e.status === 404 || e.status === 410);
       continue;
     }
     return { offer, chain, subkeySeed: seed, subkeyPubkey, deviceLabel: label, hubUrl: hubUrl.replace(/\/+$/, ""), fingerprint: deviceFingerprint(subkeyPubkey) };
   }
-  throw new PairingError(mismatch ? "wrong_identity" : "unreachable");
+  throw new PairingError(gone ? "expired" : mismatch ? "wrong_identity" : "unreachable");
 }
 
 /** The chain the claiming hub serves now, when it extends the one claimed under. */

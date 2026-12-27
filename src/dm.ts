@@ -33,6 +33,7 @@ import {
 import { DmError, HubError, RecipientHasNoDevicesError, type WavvonError } from "./errors.js";
 import { ControlRollbackError, IdentityConflictError, type ControlChain } from "./control.js";
 import type { HistoryMessage } from "./history.js";
+import { nowFrom } from "./hubHttp.js";
 import { paginate } from "./pager.js";
 
 /**
@@ -437,11 +438,13 @@ export class Dms {
     const cert = id.subkeyCert;
     const certOk = !asSelf && !!cert && (await this.client.hasCapability(PLAINTEXT_SIGNER_CERT_CAP));
     const messageId = opts.id ?? crypto.randomUUID();
-    const createdAt = v2 ? Math.floor(Date.now() / 1000) : undefined;
+    const signs = asSelf || certOk;
+    // The hub refuses a time far from its own clock, and this device's may be off.
+    const createdAt = v2 && signs ? nowFrom(await this.client.info(true)) : 0;
     const signed = v2
-      ? federatedPlaintextDmV2SigningBytes(conv, c.conv_type, content, messageId, createdAt!, c.members)
+      ? federatedPlaintextDmV2SigningBytes(conv, c.conv_type, content, messageId, createdAt, c.members)
       : federatedPlaintextDmSigningBytes(conv, c.conv_type, content);
-    const signature = asSelf || certOk ? bytesToHex(id.sign(signed)) : undefined;
+    const signature = signs ? bytesToHex(id.sign(signed)) : undefined;
     const res = await this.client.rest.POST("/conversations/{conversation_id}/messages", {
       params: { path: { conversation_id: conv } },
       body: {

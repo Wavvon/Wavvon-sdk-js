@@ -425,6 +425,18 @@ describe("recovery by guardians", () => {
     expect((await startRecovery(keys.identityId, [HUB_B.toUpperCase() + "/"], http)).state.running_hub_url).toBe(HUB_B);
   });
 
+  it("opens at the time of the hub that runs it, not this device's", async () => {
+    const hubs = recoveryHubs();
+    const { keys } = await guardedIdentity(hubs);
+    const clocks = (async (input: string, init?: RequestInit) => {
+      const res = await hubs.fetchImpl(input, init);
+      if (!String(input).endsWith("/info")) return res;
+      return Response.json({ ...(await res.json()), now: String(input).startsWith(HUB_B) ? 7_000 : 5_000 });
+    }) as typeof fetch;
+    const attempt = await startRecovery(keys.identityId, [HUB_B], { fetch: clocks, retry: fast });
+    expect(attempt.state.request.opened_at).toBe(7_000);
+  });
+
   it("an attempt that replaces another is signed by the same keys", async () => {
     const hubs = recoveryHubs();
     const http = { fetch: hubs.fetchImpl, retry: fast };

@@ -24,6 +24,8 @@ import {
 
 const noWait = { sleep: async () => {}, intervalMs: 0 };
 const HUB = "https://hub.example";
+/** Far from this machine's clock, as a device with a wrong one sees it. */
+const HUB_NOW = 5_000;
 
 function fakeHub() {
   const state = {
@@ -33,6 +35,8 @@ function fakeHub() {
     history: new Map<string, Uint8Array>(),
     tamper: false,
     refused: false,
+    /** The hub no longer holds the offer. */
+    lapsed: false,
     revocations: [] as unknown[],
     posted: [] as { path: string; body: unknown }[],
     chains: new Map<string, ControlRecord[]>(),
@@ -57,11 +61,13 @@ function fakeHub() {
     const body = raw ? JSON.parse(String(raw)) : undefined;
     init = { method: req.method };
     if (init?.method === "POST") state.posted.push({ path, body });
+    if (path === "/info") return Response.json({ public_key: "aa", now: HUB_NOW });
     if (path === "/identity/pairing/offer") {
       state.offer = body;
       return new Response(null, { status: 204 });
     }
     if (path === "/identity/pairing/claim") {
+      if (state.lapsed) return new Response("Unknown or expired token", { status: 404 });
       state.claim = body;
       return new Response(null, { status: 204 });
     }
@@ -241,12 +247,20 @@ describe("pairing, both sides", () => {
     expect(paired.keys.isMaster).toBe(false);
   });
 
+  it("dates the offer by the hub's clock, and only the hub says it expired", async () => {
+    const hub = fakeHub();
+    const host = await createPairingOffer(await master(hub), [HUB], { fetch: hub.fetchImpl });
+    expect(host.offer).toMatchObject({ issued_at: HUB_NOW, expires_at: HUB_NOW + 300 });
+    await expect(claimPairing(parsePairingCode(host.code), "phone", { fetch: hub.fetchImpl })).resolves.toMatchObject({ hubUrl: HUB });
+  });
+
   it("refuses an expired code and reports an unreachable hub", async () => {
     const hub = fakeHub();
     const keys = await master(hub);
-    const host = await createPairingOffer(keys, [HUB], { fetch: hub.fetchImpl, now: 1000 });
-    expect(() => parsePairingCode(host.code)).toThrowError(expect.objectContaining({ kind: "expired" }));
-    const offer = parsePairingCode(host.code, 0);
+    const host = await createPairingOffer(keys, [HUB], { fetch: hub.fetchImpl });
+    const offer = parsePairingCode(host.code);
+    hub.state.lapsed = true;
+    await expect(claimPairing(offer, "x", { fetch: hub.fetchImpl })).rejects.toMatchObject({ kind: "expired" });
     const down = (async () => new Response("no", { status: 503 })) as typeof fetch;
     await expect(claimPairing(offer, "x", { fetch: down, retry: { maxAttempts: 1 } })).rejects.toMatchObject({ kind: "unreachable" });
   });

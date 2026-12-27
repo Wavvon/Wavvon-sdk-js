@@ -45,6 +45,18 @@ export async function hubCall(
 }
 
 /**
+ * The hub's clock, unix seconds, from `GET /info`: what to sign with wherever
+ * the hub compares the signed time with its own, as this device's clock may be
+ * off. A hub too old to say it leaves only the device's clock.
+ */
+export async function hubNow(target: HubTarget, opts?: HubCallOptions): Promise<number> {
+  return nowFrom((await (await hubCall(target, "/info", {}, opts)).json()) as { now?: number });
+}
+
+/** The hub's clock in an `/info` answer just read. */
+export const nowFrom = (info: { now?: number }): number => info.now ?? Math.floor(Date.now() / 1000);
+
+/**
  * How long a read that merges what every hub says still waits for the others
  * once one hub has answered. Several home hubs exist so that one that is down
  * holds nothing up.

@@ -21,7 +21,7 @@ import { toEveryHub, type FanOut } from "./devices.js";
 import { WavvonError } from "./errors.js";
 import { deviceIdlePolicyHash } from "./deviceWire.js";
 import { getHomeHubDesignation, homeHubListHash, verifyHomeHubList, type HomeHubList } from "./homeHub.js";
-import { fromEveryHub, hubCall, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
+import { fromEveryHub, hubCall, hubNow, hubUrlOf, type HubCallOptions, type HubTarget } from "./hubHttp.js";
 import { NoHomeHubError, liveState, refreshControl } from "./identityControl.js";
 import { IdentityKeys, type ChainChange } from "./identityKeys.js";
 import {
@@ -309,6 +309,7 @@ export interface StartRecoveryOptions extends HubCallOptions {
   via?: string;
   deviceLabel?: string;
   requestId?: string;
+  /** When it opens, unix seconds. Default: the running hub's clock. */
   now?: number;
 }
 
@@ -347,20 +348,22 @@ export async function startRecovery(identityId: string, hubs: readonly string[],
   const ordered = [...candidates.filter((_, i) => up[i]?.ok), ...candidates.filter((_, i) => !up[i]?.ok)];
   let lastError: unknown;
   for (const hub of ordered) {
-    const running = hub.hub_pubkey || (await hubPubkey(hub.url, opts));
-    const request = buildRecoveryRequest(controller, {
-      identity_id: identityId,
-      request_id: opts.requestId ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16))),
-      running_hub: running,
-      based_on_seq: chain.sequence,
-      policy_hash: recoveryPolicyHash(policy),
-      home_hubs_hash: homeHubListHash(list),
-      new_subkey: subkey.publicKey,
-      device_label: label,
-      // Later than the one it replaces, so every hub agrees on the newest.
-      opened_at: Math.max(opts.now ?? now(), before ? before.request.opened_at + 1 : 0),
-    });
+    let request: RecoveryRequest;
     try {
+      const running = hub.hub_pubkey || (await hubPubkey(hub.url, opts));
+      const openedAt = opts.now ?? (await hubNow(hub.url, opts));
+      request = buildRecoveryRequest(controller, {
+        identity_id: identityId,
+        request_id: opts.requestId ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16))),
+        running_hub: running,
+        based_on_seq: chain.sequence,
+        policy_hash: recoveryPolicyHash(policy),
+        home_hubs_hash: homeHubListHash(list),
+        new_subkey: subkey.publicKey,
+        device_label: label,
+        // Later than the one it replaces, so every hub agrees on the newest.
+        opened_at: Math.max(openedAt, before ? before.request.opened_at + 1 : 0),
+      });
       await hubCall(hub.url, `/identity/${identityId}/recovery/requests`, { method: "POST", body: request }, opts);
     } catch (e) {
       lastError = e;

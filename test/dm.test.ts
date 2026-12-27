@@ -83,7 +83,7 @@ function fakeHub(caps: string[] = CAPS) {
     const req = input instanceof Request ? input : new Request(String(input), init);
     const url = new URL(req.url);
     const path = url.pathname;
-    if (path === "/info") return Response.json({ public_key: "aa".repeat(32), capabilities: caps });
+    if (path === "/info") return Response.json({ public_key: "aa".repeat(32), capabilities: caps, now: 5_000 });
     if (path === "/auth/challenge") return Response.json({ challenge: "00".repeat(32), scheme: "tagged-v1" });
     if (path === "/auth/verify") {
       const body = (await req.json()) as { public_key: string; subkey_cert?: SubkeyCert; control_chain?: ControlRecord[] };
@@ -576,14 +576,16 @@ describe("Dms (envelope v3)", () => {
   });
 
   it("sends the explicit plaintext DM signed, and send never does", async () => {
-    const hub = fakeHub([...CAPS, "dms.plaintext.v2"]);
+    const hub = fakeHub([...CAPS, "dms.plaintext.v2", "dms.plaintext.signercert"]);
     const A = await account(hub);
     const B = await account(hub);
     const alice = party(hub, A);
     await alice.dms.createConversation(B.identityId);
     await alice.dms.sendPlaintext("c1", "hi");
-    const body = hub.posted[0] as { plaintext_signature?: string; plaintext_signer_cert?: SubkeyCert };
-    expect(body).toBeTruthy();
+    const body = hub.posted[0] as { plaintext_signature?: string; plaintext_signer_cert?: SubkeyCert; created_at?: number };
+    expect(body.plaintext_signature).toBeTruthy();
+    // The hub's clock, not this device's.
+    expect(body.created_at).toBe(5_000);
   });
 });
 

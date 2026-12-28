@@ -88,6 +88,8 @@ export function voicePacketOpen(
 const POSITION_EVERY_MS = 50;
 const SPEAKING_IDLE_MS = 200;
 const STEP_TIMEOUT_MS = 15_000;
+/** A hub that goes down closes the audio first: how long its socket has to follow. */
+const LINK_GRACE_MS = 10_000;
 
 export interface Participant {
   publicKey: string;
@@ -143,7 +145,7 @@ export type VoiceEvent =
     }
   /** A moderator removed this program from the room. The room is closed and not rejoined; joining again is allowed at once. */
   | { type: "kicked" }
-  /** The socket dropped, which ended the room on the hub; the SDK is joining again with a fresh key. If that fails, the error is reported and the room closes. */
+  /** The socket or the audio connection dropped; the SDK joins again with a fresh key once the socket is back. If that fails, the error is reported and the room closes. */
   | { type: "rejoining" }
   /**
    * The room is joined again. Its roster, sender ids and `maySpeak` are new,
@@ -352,7 +354,10 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   private lastPosition = -Infinity;
   private tick: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
+  private waitingForHello = false;
+  private linkTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly unsubscribe: () => void;
+  private readonly unwatch: () => void;
   private readonly ownsStream: boolean;
   private readonly transport: VoiceTransport;
 
@@ -372,6 +377,10 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this.sendFromWorker = opts.sendFrom === "worker";
     this.onChannel = opts.onChannel;
     this.unsubscribe = stream.on("*", (ev) => this.inbox.push(ev));
+    // Closed for good while the room waits to join again: no hello will come.
+    this.unwatch = stream.onStateChange((s) => {
+      if (s === "closed" && this.waitingForHello) this.giveUp("socket closed");
+    });
   }
 
   /** @internal */
@@ -393,9 +402,11 @@ export class Voice implements AsyncIterable<VoiceEvent> {
   shutdown(): void {
     this.stopped = true;
     clearInterval(this.tick);
+    clearTimeout(this.linkTimer);
     this.link?.close();
     this.link = undefined;
     this.unsubscribe();
+    this.unwatch();
     if (this.ownsStream) this.stream.close();
     this.inbox.close();
     this.out.close();
@@ -502,11 +513,9 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     this.trySend({ type: "voice_speaking", channel_id: this._channelId, speaking });
   }
 
-  /** The worker lost the channel it owns: ends the room's audio as a closed channel would. */
+  /** The worker lost the channel it owns: handled as a channel that closed here. */
   channelClosed(): void {
-    if (!this.link) return;
-    this.link = undefined;
-    if (this.inRoom) this.fail(new VoiceError("transport", "voice data channel closed"));
+    if (this.link) this.linkLost();
   }
 
   /**
@@ -645,6 +654,32 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     }
   }
 
+  /**
+   * The audio connection is gone and nobody here closed it. A hub that went
+   * down takes the socket too, and the next `hello` joins again. If the
+   * socket stays up, only the audio was lost, and the room is over.
+   */
+  private linkLost() {
+    this.link?.close();
+    this.link = undefined;
+    // After leave the close is ours.
+    if (!this.inRoom) return;
+    this.inRoom = false;
+    this.waitingForHello = true;
+    this.emit({ type: "rejoining" });
+    if (this.stream.state === "closed") return this.giveUp("socket closed");
+    this.linkTimer = setTimeout(() => {
+      if (this.waitingForHello && this.stream.state === "open") this.giveUp("voice data channel closed");
+    }, LINK_GRACE_MS);
+  }
+
+  private giveUp(reason: string) {
+    this.fail(new VoiceError("transport", reason));
+    // With the socket up the hub still lists us.
+    if (this.stream.state === "open") this.trySend({ type: "voice_leave", channel_id: this._channelId });
+    this.shutdown();
+  }
+
   private async loop() {
     while (!this.stopped) {
       const ev = await this.inbox.next();
@@ -658,10 +693,12 @@ export class Voice implements AsyncIterable<VoiceEvent> {
 
   /** A failed rejoin leaves no room on the hub, so it closes this one: `next()` ends after the error. */
   private async rejoin() {
+    clearTimeout(this.linkTimer);
+    if (!this.waitingForHello) this.emit({ type: "rejoining" });
+    this.waitingForHello = false;
     this.inRoom = false;
     this.link?.close();
     this.link = undefined;
-    this.emit({ type: "rejoining" });
     try {
       while (!(await this.establish(this._channelId, true))) {
         // The socket dropped again: what was asked went with it, so ask again.
@@ -720,10 +757,7 @@ export class Voice implements AsyncIterable<VoiceEvent> {
     const link: Link = await offer.accept(answer, {
       onMessage: (p) => this.onDatagram(p),
       onClose: () => {
-        if (this.link !== link) return;
-        this.link = undefined;
-        // After leave or during a rejoin the close is ours.
-        if (this.inRoom) this.fail(new VoiceError("transport", "voice data channel closed"));
+        if (this.link === link) this.linkLost();
       },
     });
 

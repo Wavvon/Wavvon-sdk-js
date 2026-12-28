@@ -12,6 +12,7 @@ function fakeStream() {
   let deliver: (ev: Frame) => void = () => {};
   const stream = {
     state: "open",
+    onStateChange: () => () => {},
     on: (_type: string, fn: (ev: Frame) => void) => {
       deliver = fn;
       return () => {};

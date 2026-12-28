@@ -148,6 +148,9 @@ class FakeStream {
     this.handlers.add(fn);
     return () => this.handlers.delete(fn);
   }
+  onStateChange() {
+    return () => {};
+  }
   send(m: ClientMessage) {
     this.sent.push(m);
     const raw = m as unknown as Record<string, unknown>;
@@ -383,7 +386,7 @@ describe("Voice sendFrom worker", () => {
     expect(FakePeer.last.channel.sent).toEqual([Uint8Array.of(1, 2)]);
     voice.channelClosed();
     const ev = await voice.next();
-    expect(ev?.type).toBe("error");
+    expect(ev?.type).toBe("rejoining");
     await voice.leave();
   });
 

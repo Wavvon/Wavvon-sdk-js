@@ -190,7 +190,7 @@ export type KnownEvent =
   | { type: "voice_participant_joined"; channel_id: string; participant: VoiceParticipantInfo }
   | { type: "voice_participant_left"; channel_id: string; public_key: string }
   | { type: "voice_participant_speaking"; channel_id: string; public_key: string; speaking: boolean }
-  | { type: "voice_participant_self_state"; channel_id: string; public_key: string; muted: boolean; deafened: boolean }
+  | { type: "voice_participant_self_state"; channel_id: string; public_key: string; muted: boolean; deafened: boolean; camera?: boolean }
   | { type: "voice_roster_update"; channel_id: string; participants: VoiceRosterEntry[] }
   | { type: "voice_hands"; channel_id: string; public_keys: string[] }
   | { type: "voice_pins"; channel_id: string; public_keys: string[] }

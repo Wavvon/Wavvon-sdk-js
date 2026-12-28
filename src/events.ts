@@ -144,6 +144,9 @@ export type KnownEvent =
       device_label: string;
       opened_at: number;
     }
+  | { type: "channel_members_changed"; channel_id: string }
+  /** Events of an ally's channel were missed: read it again. */
+  | { type: "channel_resync"; channel_id: string }
   | { type: "forum_event"; channel_id: string; event: Record<string, unknown> }
   /** The card message stays, with no poll to show. */
   | { type: "poll_deleted"; channel_id: string; poll_id: string }
@@ -229,6 +232,7 @@ export type KnownEvent =
   | { type: "video_participant_enabled"; channel_id: string; pubkey: string }
   | { type: "video_participant_disabled"; channel_id: string; pubkey: string }
   | { type: "video_participants"; channel_id: string; pubkeys: string[] }
+  | { type: "video_request_in"; channel_id: string; from_pubkey: string; to_pubkey: string; watch: boolean }
   | { type: "video_offer_in"; channel_id: string; from_pubkey: string; to_pubkey: string; sdp: string }
   | { type: "video_answer_in"; channel_id: string; from_pubkey: string; to_pubkey: string; sdp: string }
   | { type: "video_ice_in"; channel_id: string; from_pubkey: string; to_pubkey: string; candidate: string }
@@ -292,6 +296,8 @@ const KNOWN_TYPES = new Set<string>([
   "identity_recovery_requested",
   "recovery_approval_requested",
   "recovery_admin_decision_needed",
+  "channel_members_changed",
+  "channel_resync",
   "forum_event",
   "poll_deleted",
   "poll_vote_updated",
@@ -329,6 +335,7 @@ const KNOWN_TYPES = new Set<string>([
   "video_participant_enabled",
   "video_participant_disabled",
   "video_participants",
+  "video_request_in",
   "video_offer_in",
   "video_answer_in",
   "video_ice_in",
@@ -401,6 +408,7 @@ export type ClientMessage =
   | { type: "voice_zone_destroy"; zone_id: string }
   | { type: "video_enable"; channel_id: string }
   | { type: "video_disable"; channel_id: string }
+  | { type: "video_request"; channel_id: string; to_pubkey: string; watch: boolean }
   | { type: "video_offer"; channel_id: string; to_pubkey: string; sdp: string }
   | { type: "video_answer"; channel_id: string; to_pubkey: string; sdp: string }
   | { type: "video_ice"; channel_id: string; to_pubkey: string; candidate: string }

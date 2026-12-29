@@ -3,7 +3,7 @@ import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, seedBytes, utf8 } from "./bytes.js";
-import { dhScalarFromSeed } from "./master.js";
+import { dhScalarFromSeed } from "./dhScalar.js";
 
 // wrapped = eph_x25519_pub[32] || aes_gcm_nonce[12] || ciphertext+tag[48]
 // key     = HKDF-SHA256(ikm = ecdh, salt = eph_pub, info = "wavvon/ecies/v1", 32)
@@ -54,10 +54,3 @@ export function unwrapBlobKey(wrappedHex: string, recipientSeed: string | Uint8A
   return gcm(key, nonce).decrypt(bytes.slice(44));
 }
 
-/**
- * The paired device's side of `wrapped_dh_seed_hex`: the canonical identity's
- * X25519 DH scalar, hex, ready for `deviceIdentity({ dhScalar })`.
- */
-export function unwrapDhScalar(wrappedHex: string, deviceSeed: string | Uint8Array): string {
-  return bytesToHex(unwrapBlobKey(wrappedHex, deviceSeed));
-}

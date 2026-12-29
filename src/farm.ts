@@ -44,5 +44,5 @@ export async function admitFarmToken(
   if (!(probe.status === 403 && /requires an invite code/i.test(text))) return;
   if (!inviteCode) throw new HubError(probe.status, text);
   const joined = await call(`/join/${encodeURIComponent(inviteCode)}`, "POST");
-  if (!joined.ok) throw new HubError(joined.status, await joined.text());
+  if (!joined.ok) throw new HubError(joined.status, await joined.text(), joined.headers);
 }

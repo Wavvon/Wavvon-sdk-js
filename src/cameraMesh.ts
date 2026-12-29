@@ -1,7 +1,7 @@
-// Cameras in a voice room (video-voice.md): a full mesh, one peer connection
-// per participant with a camera on. Media is peer to peer; the hub only relays
-// the signalling. The smaller public key makes the offer, so two cameras
-// turned on at once never offer to each other.
+// Cameras in a voice room (video-voice.md). Media is peer to peer, which shows
+// each side the other's address, so a camera is only announced: nothing opens
+// until someone asks to watch it. One connection per camera watched, offered by
+// the side with the camera; two people watching each other hold two.
 //
 // Create it when you JOIN the room, not when a camera goes on: the hub sends
 // the list of open cameras once, at join.
@@ -15,8 +15,10 @@ const ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
 export interface CameraMeshOptions {
   /** The public key the hub knows you by, which for a paired device is not its own. */
   publicKey: string;
+  /** Who else has a camera on now; `watch` opens one. */
+  onCameras?: (publicKeys: string[]) => void;
   onStream: (publicKey: string, stream: MediaStream) => void;
-  /** Someone's camera went off, they left, or the connection failed. */
+  /** A camera you watched is closed: it went off, they left, or the connection failed. */
   onGone: (publicKey: string) => void;
   /** The hub refused your camera. It is already off again, its tracks stopped. */
   onRefused?: (message: string) => void;
@@ -27,7 +29,11 @@ export interface CameraMeshOptions {
 }
 
 export class CameraMesh {
-  private readonly peers = new Map<string, RTCPeerConnection>();
+  /** Cameras I watch, by who holds them. */
+  private readonly incoming = new Map<string, RTCPeerConnection>();
+  /** Who watches mine. */
+  private readonly outgoing = new Map<string, RTCPeerConnection>();
+  private readonly watched = new Set<string>();
   /** Everyone else with a camera on. */
   private cameras = new Set<string>();
   private local: MediaStream | null = null;
@@ -49,10 +55,22 @@ export class CameraMesh {
     if (this.disposed) return;
     this.local = stream;
     this.announce();
-    this.enqueue(() => this.offerToAll());
   }
 
-  /** Turns your camera off and stops its tracks. Others are still followed, for the next `enable`. */
+  /** Opens someone's camera; it arrives in `onStream`. */
+  watch(publicKey: string): void {
+    if (this.disposed || !this.cameras.has(publicKey) || this.watched.has(publicKey)) return;
+    this.watched.add(publicKey);
+    this.request(publicKey, true);
+  }
+
+  unwatch(publicKey: string): void {
+    if (!this.watched.has(publicKey)) return;
+    this.request(publicKey, false);
+    this.drop(publicKey);
+  }
+
+  /** Turns your camera off and stops its tracks. The cameras you watch stay open. */
   disable(): void {
     if (!this.local) return;
     for (const track of this.local.getTracks()) track.stop();
@@ -62,11 +80,12 @@ export class CameraMesh {
     } catch {
       // The socket is gone, and the hub turned the camera off with it.
     }
-    for (const key of [...this.peers.keys()]) this.closePeer(key);
+    this.closeOutgoing();
   }
 
   dispose(): void {
     if (this.disposed) return;
+    for (const key of [...this.watched]) this.unwatch(key);
     this.disable();
     this.disposed = true;
     this.cameras.clear();
@@ -76,7 +95,8 @@ export class CameraMesh {
   /**
    * Feeds a hub message; anything that does not concern this room's cameras is
    * ignored. Only for a `send` function: an `EventStream` is listened to. Pass
-   * the `voice_joined` and `error` messages too: they carry a rejoin and a refusal.
+   * the `voice_joined`, `voice_participant_left` and `error` messages too: they
+   * carry a rejoin, someone leaving and a refusal.
    *
    * Messages are applied one at a time, in arrival order: an ICE candidate
    * handled while its offer was still being applied would find no remote
@@ -84,7 +104,7 @@ export class CameraMesh {
    */
   handle(msg: Record<string, unknown>): Promise<void> {
     const refused = msg.type === "error" && msg.context === "video_enable";
-    const ours = typeof msg.type === "string" && (msg.type.startsWith("video_") || msg.type === "voice_joined") && msg.channel_id === this.channelId;
+    const ours = typeof msg.type === "string" && (msg.type.startsWith("video_") || msg.type === "voice_joined" || msg.type === "voice_participant_left") && msg.channel_id === this.channelId;
     if (!refused && !ours) return Promise.resolve();
     return this.enqueue(() => this.apply(msg));
   }
@@ -92,6 +112,14 @@ export class CameraMesh {
   private announce(): void {
     this.send({ type: "subscribe", channel_id: this.channelId });
     this.send({ type: "video_enable", channel_id: this.channelId });
+  }
+
+  private request(key: string, watch: boolean): void {
+    try {
+      this.send({ type: "video_request", channel_id: this.channelId, to_pubkey: key, watch });
+    } catch {
+      // The socket is gone: a rejoin asks again for what is still watched.
+    }
   }
 
   private enqueue(step: () => Promise<void>): Promise<void> {
@@ -113,80 +141,107 @@ export class CameraMesh {
       case "voice_joined":
         // Joined again after the socket dropped: the hub turned our camera off
         // with it, and lists the cameras that are on right after this.
-        for (const key of [...this.peers.keys()]) this.closePeer(key);
-        this.cameras.clear();
+        this.closeOutgoing();
+        for (const key of [...this.incoming.keys()]) this.closeIncoming(key);
+        this.setCameras([]);
         if (this.local) this.announce();
         return;
       case "video_participants":
-        this.cameras = new Set((msg.pubkeys as string[]).filter((key) => key !== me));
-        return this.offerToAll();
+        this.setCameras((msg.pubkeys as string[]).filter((key) => key !== me));
+        for (const key of [...this.watched]) {
+          if (!this.cameras.has(key)) this.drop(key);
+          else if (!this.incoming.has(key)) this.request(key, true);
+        }
+        return;
       case "video_participant_enabled": {
         const key = msg.pubkey as string;
         if (key === me) return;
-        this.cameras.add(key);
-        return this.offer(key);
+        this.setCameras([...this.cameras, key]);
+        return;
       }
       case "video_participant_disabled": {
         const key = msg.pubkey as string;
-        this.cameras.delete(key);
-        this.closePeer(key);
+        this.setCameras([...this.cameras].filter((other) => other !== key));
+        this.drop(key);
         return;
       }
+      case "voice_participant_left":
+        this.close(this.outgoing, msg.public_key as string);
+        return;
     }
     if (msg.to_pubkey !== me) return;
     const from = msg.from_pubkey as string;
-    if (msg.type === "video_offer_in") {
-      if (!this.local) return;
-      const pc = this.peers.get(from) ?? this.open(from);
+    if (msg.type === "video_request_in") {
+      this.close(this.outgoing, from);
+      if (!msg.watch || !this.local) return;
+      const pc = this.open(from, this.outgoing);
+      for (const track of this.local.getTracks()) pc.addTrack(track, this.local);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this.send({ type: "video_offer", channel_id: this.channelId, to_pubkey: from, sdp: offer.sdp ?? "" });
+    } else if (msg.type === "video_offer_in") {
+      if (!this.watched.has(from)) return;
+      this.close(this.incoming, from);
+      const pc = this.open(from, this.incoming);
       await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp as string });
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       this.send({ type: "video_answer", channel_id: this.channelId, to_pubkey: from, sdp: answer.sdp ?? "" });
     } else if (msg.type === "video_answer_in") {
-      await this.peers.get(from)?.setRemoteDescription({ type: "answer", sdp: msg.sdp as string });
+      await this.outgoing.get(from)?.setRemoteDescription({ type: "answer", sdp: msg.sdp as string });
     } else if (msg.type === "video_ice_in") {
-      await this.peers.get(from)?.addIceCandidate(JSON.parse(msg.candidate as string) as RTCIceCandidateInit);
+      const { camera, ...candidate } = JSON.parse(msg.candidate as string) as RTCIceCandidateInit & { camera: boolean };
+      await (camera ? this.incoming : this.outgoing).get(from)?.addIceCandidate(candidate);
     }
   }
 
-  private async offerToAll(): Promise<void> {
-    for (const key of this.cameras) await this.offer(key);
+  private setCameras(keys: string[]): void {
+    this.cameras = new Set(keys);
+    this.options.onCameras?.([...this.cameras]);
   }
 
-  private async offer(key: string): Promise<void> {
-    if (!this.local || this.options.publicKey >= key || this.peers.has(key)) return;
-    const pc = this.open(key);
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    this.send({ type: "video_offer", channel_id: this.channelId, to_pubkey: key, sdp: offer.sdp ?? "" });
-  }
-
-  private open(key: string): RTCPeerConnection {
+  private open(key: string, side: Map<string, RTCPeerConnection>): RTCPeerConnection {
     const pc = new (this.options.peer ?? RTCPeerConnection)({ iceServers: this.options.iceServers ?? ICE_SERVERS });
-    if (this.local) for (const track of this.local.getTracks()) pc.addTrack(track, this.local);
     pc.addEventListener("icecandidate", (e) => {
-      if (!e.candidate || this.peers.get(key) !== pc) return;
+      if (!e.candidate || side.get(key) !== pc) return;
       try {
-        this.send({ type: "video_ice", channel_id: this.channelId, to_pubkey: key, candidate: JSON.stringify(e.candidate.toJSON()) });
+        // `camera` says which of the two connections it is for, when each watches the other.
+        const candidate = JSON.stringify({ ...e.candidate.toJSON(), camera: side === this.outgoing });
+        this.send({ type: "video_ice", channel_id: this.channelId, to_pubkey: key, candidate });
       } catch {
         // The socket is gone: the other side drops this camera.
       }
     });
-    pc.addEventListener("track", (e) => this.options.onStream(key, e.streams[0] ?? new MediaStream([e.track])));
+    if (side === this.incoming) pc.addEventListener("track", (e) => this.options.onStream(key, e.streams[0] ?? new MediaStream([e.track])));
     // "disconnected" usually recovers; closing there would tear down a working
     // call after a hiccup. Whoever really leaves is announced by the hub.
     pc.addEventListener("connectionstatechange", () => {
-      if (pc.connectionState === "failed" && this.peers.get(key) === pc) this.closePeer(key);
+      if (pc.connectionState !== "failed" || side.get(key) !== pc) return;
+      if (side === this.incoming) this.unwatch(key);
+      else this.close(side, key);
     });
-    this.peers.set(key, pc);
+    side.set(key, pc);
     return pc;
   }
 
-  private closePeer(key: string): void {
-    const pc = this.peers.get(key);
-    if (!pc) return;
-    this.peers.delete(key);
+  private close(side: Map<string, RTCPeerConnection>, key: string): boolean {
+    const pc = side.get(key);
+    if (!pc) return false;
+    side.delete(key);
     pc.close();
-    this.options.onGone(key);
+    return true;
+  }
+
+  private closeOutgoing(): void {
+    for (const key of [...this.outgoing.keys()]) this.close(this.outgoing, key);
+  }
+
+  private closeIncoming(key: string): void {
+    if (this.close(this.incoming, key)) this.options.onGone(key);
+  }
+
+  private drop(key: string): void {
+    const watched = this.watched.delete(key);
+    if (this.close(this.incoming, key) || watched) this.options.onGone(key);
   }
 }

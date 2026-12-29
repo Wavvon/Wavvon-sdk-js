@@ -1,4 +1,6 @@
 import type { components } from "./generated/schema.js";
+import type { DeviceKeyRecord } from "./deviceWire.js";
+import type { ControlRecord } from "./control.js";
 import { HubError } from "./errors.js";
 import { pushSample, rttStats, type RttStats } from "./connectionStats.js";
 import { backoffDelay, type RetryOptions } from "./retry.js";
@@ -41,6 +43,10 @@ export interface VoiceParticipantInfo {
   visiting_from?: string;
   muted?: boolean;
   deafened?: boolean;
+  /** The record this participant joined with, verified by the hub; peers wrap the voice key to it. Absent for a keyless join. */
+  device_record?: DeviceKeyRecord;
+  /** The control chain the joiner presented with the record, when it did; peers check the record against it and their pin. */
+  device_chain?: ControlRecord[];
 }
 
 export interface VoiceRosterEntry {
@@ -76,6 +82,8 @@ export interface HubStreamInfo {
 
 export interface VoiceKeyBundle {
   recipient_pubkey: string;
+  /** The device the key is wrapped to: the one the recipient joined with. */
+  recipient_device_id: string;
   ciphertext_hex: string;
   nonce_hex: string;
 }
@@ -92,10 +100,56 @@ export type KnownEvent =
   | { type: "message_unpinned"; channel_id: string; message_id: string }
   | { type: "reactions_updated"; channel_id: string; message_id: string; reactions: Reaction[] }
   | { type: "typing"; channel_id: string; public_key: string; display_name: string | null; typing: boolean }
-  | { type: "dm"; conversation_id: string; sender: string; sender_name: string | null; content: string; timestamp: number }
+  /** `message_id` is missing from a hub before 0.13. A home hub may get an older message late: `timestamp` is when it was sent. */
+  | { type: "dm"; conversation_id: string; message_id?: string; sender: string; sender_name: string | null; content: string; timestamp: number }
+  /** No home hub of the recipient took a DM of yours, after about 35 minutes of tries. */
+  | { type: "dm_delivery_failed"; conversation_id: string; message_id: string }
   | { type: "dm_typing"; conversation_id: string; sender: string; sender_name: string | null; typing: boolean }
   | { type: "dm_member_changed"; conversation_id: string; added: string[]; removed: string[] }
+  /** An identity's list of device DM keys changed: refetch it. `master` is the identity id (the hub keeps the old field name). */
+  | { type: "dm_devices_changed"; master: string }
+  /** The identity's control chain moved (a transfer, a recovery or a new controller): re-read it from the home hubs. Sent to the identity's own sessions. */
+  | { type: "identity_control_changed"; identity_id: string; sequence: number }
+  /** A recovery request exists for this identity: the master shows Cancel, a linked device shows the request and who can cancel it. */
+  | {
+      type: "identity_recovery_requested";
+      identity_id: string;
+      request_id: string;
+      request_hash: string;
+      running_hub: string;
+      device_label: string;
+      opened_at: number;
+      wait_ends_at: number | null;
+    }
+  /** This member is a recovery guardian of `identity_id` and a request needs their approval. A hint: fetch the request from the running hub first. */
+  | {
+      type: "recovery_approval_requested";
+      friend_id: string;
+      identity_id: string;
+      request_id: string;
+      request_hash: string;
+      factor_id: string;
+      salt: string;
+      running_hub_url: string;
+      device_label: string;
+      opened_at: number;
+    }
+  /** A recovery names this hub's admin as a guardian and waits for a decision, sent to every member holding `identity.recovery.approve`. A hint: the queue is `listAdminRecoveryRequests`. */
+  | {
+      type: "recovery_admin_decision_needed";
+      identity_id: string;
+      request_id: string;
+      request_hash: string;
+      factor_id: string;
+      device_label: string;
+      opened_at: number;
+    }
+  | { type: "channel_members_changed"; channel_id: string }
+  /** Events of an ally's channel were missed: read it again. */
+  | { type: "channel_resync"; channel_id: string }
   | { type: "forum_event"; channel_id: string; event: Record<string, unknown> }
+  /** The card message stays, with no poll to show. */
+  | { type: "poll_deleted"; channel_id: string; poll_id: string }
   | { type: "poll_vote_updated"; channel_id: string; poll_id: string; totals: Record<string, number> }
   | {
       type: "soundboard_played";
@@ -106,13 +160,16 @@ export type KnownEvent =
       public_key: string;
     }
   | { type: "member_online"; public_key: string }
-  | { type: "member_offline"; public_key: string }
+  /** `left`: no longer a member (left, kicked or banned). */
+  | { type: "member_offline"; public_key: string; left?: boolean }
   | {
       type: "member_updated";
       public_key: string;
       display_name: string | null;
       avatar: string | null;
       name_color?: string | null;
+      /** The worn crest, null when the member took it off; absent from a hub that does not send it (leave it as it was). */
+      crest?: components["schemas"]["WornCrest"] | null;
     }
   | { type: "member_status"; public_key: string; status: string | null; custom: string | null }
   | { type: "channels_updated" }
@@ -133,7 +190,7 @@ export type KnownEvent =
   | { type: "voice_participant_joined"; channel_id: string; participant: VoiceParticipantInfo }
   | { type: "voice_participant_left"; channel_id: string; public_key: string }
   | { type: "voice_participant_speaking"; channel_id: string; public_key: string; speaking: boolean }
-  | { type: "voice_participant_self_state"; channel_id: string; public_key: string; muted: boolean; deafened: boolean }
+  | { type: "voice_participant_self_state"; channel_id: string; public_key: string; muted: boolean; deafened: boolean; camera?: boolean }
   | { type: "voice_roster_update"; channel_id: string; participants: VoiceRosterEntry[] }
   | { type: "voice_hands"; channel_id: string; public_keys: string[] }
   | { type: "voice_pins"; channel_id: string; public_keys: string[] }
@@ -145,10 +202,12 @@ export type KnownEvent =
       channel_id: string;
       from_sender_id: number;
       from_pubkey: string;
+      sender_device_id: string;
+      recipient_device_id: string;
       ciphertext_hex: string;
       nonce_hex: string;
     }
-  | { type: "voice_key_request"; channel_id: string; new_sender_id: number; new_pubkey: string }
+  | { type: "voice_key_request"; channel_id: string; new_sender_id: number; new_pubkey: string; new_device_id?: string }
   | {
       type: "voice_move";
       target_channel_id: string;
@@ -173,6 +232,7 @@ export type KnownEvent =
   | { type: "video_participant_enabled"; channel_id: string; pubkey: string }
   | { type: "video_participant_disabled"; channel_id: string; pubkey: string }
   | { type: "video_participants"; channel_id: string; pubkeys: string[] }
+  | { type: "video_request_in"; channel_id: string; from_pubkey: string; to_pubkey: string; watch: boolean }
   | { type: "video_offer_in"; channel_id: string; from_pubkey: string; to_pubkey: string; sdp: string }
   | { type: "video_answer_in"; channel_id: string; from_pubkey: string; to_pubkey: string; sdp: string }
   | { type: "video_ice_in"; channel_id: string; from_pubkey: string; to_pubkey: string; candidate: string }
@@ -228,9 +288,18 @@ const KNOWN_TYPES = new Set<string>([
   "reactions_updated",
   "typing",
   "dm",
+  "dm_delivery_failed",
   "dm_typing",
   "dm_member_changed",
+  "dm_devices_changed",
+  "identity_control_changed",
+  "identity_recovery_requested",
+  "recovery_approval_requested",
+  "recovery_admin_decision_needed",
+  "channel_members_changed",
+  "channel_resync",
   "forum_event",
+  "poll_deleted",
   "poll_vote_updated",
   "soundboard_played",
   "member_online",
@@ -266,6 +335,7 @@ const KNOWN_TYPES = new Set<string>([
   "video_participant_enabled",
   "video_participant_disabled",
   "video_participants",
+  "video_request_in",
   "video_offer_in",
   "video_answer_in",
   "video_ice_in",
@@ -313,7 +383,7 @@ export type ClientMessage =
   | { type: "app_join"; app_id: string; channel_id: string }
   | { type: "app_dismiss"; channel_id: string }
   | { type: "mini_app_message"; app_id: string; channel_id: string; payload: string; to_pubkey?: string }
-  | { type: "voice_join"; channel_id: string }
+  | { type: "voice_join"; channel_id: string; device_record?: DeviceKeyRecord; device_chain?: ControlRecord[] }
   | { type: "voice_leave"; channel_id: string }
   | { type: "voice_watch"; channel_id: string }
   | { type: "voice_unwatch" }
@@ -338,6 +408,7 @@ export type ClientMessage =
   | { type: "voice_zone_destroy"; zone_id: string }
   | { type: "video_enable"; channel_id: string }
   | { type: "video_disable"; channel_id: string }
+  | { type: "video_request"; channel_id: string; to_pubkey: string; watch: boolean }
   | { type: "video_offer"; channel_id: string; to_pubkey: string; sdp: string }
   | { type: "video_answer"; channel_id: string; to_pubkey: string; sdp: string }
   | { type: "video_ice"; channel_id: string; to_pubkey: string; candidate: string }

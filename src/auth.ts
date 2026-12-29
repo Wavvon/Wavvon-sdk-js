@@ -1,6 +1,6 @@
-import { ed25519, x25519 } from "@noble/curves/ed25519.js";
-import { sha512 } from "@noble/hashes/sha2.js";
-import { bytesToHex, concatBytes, hexToBytes, u64le, utf8 } from "./bytes.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { bytesToHex, concatBytes, hexToBytes, utf8 } from "./bytes.js";
+import { subkeyCertSigningBytesV2, verifySig, type ControlRecord } from "./control.js";
 import { AuthSchemeError, HubError } from "./errors.js";
 import { fetchWithRetry, isTransientStatus, type RetryOptions } from "./retry.js";
 
@@ -8,9 +8,14 @@ export const AUTH_CHALLENGE_SCHEME = "tagged-v1";
 export const BOUND_AUTH_CHALLENGE_SCHEME = "tagged-v2";
 const AUTH_CHALLENGE_LEN = 32;
 
-/** A master-signed certificate naming a device subkey (wire-format.md, SubkeyCert). */
+/**
+ * A device's link to an identity, signed by the controller key of the era
+ * `control_seq` (wire-format.md, SubkeyCert v2). Live while that era is the
+ * head's, or the head carries the subkey.
+ */
 export interface SubkeyCert {
-  master_pubkey: string;
+  identity_id: string;
+  control_seq: number;
   subkey_pubkey: string;
   device_label: string;
   issued_at: number;
@@ -19,108 +24,68 @@ export interface SubkeyCert {
   signature: string;
 }
 
-/** A keypair the program holds. The seed never leaves this object. */
+/** A key the program holds. The secret never leaves this object. */
 export interface Identity {
-  /** Ed25519 public key, lowercase hex. */
+  /** Ed25519 public key, lowercase hex: the key that signs in (a device's subkey). */
   readonly publicKey: string;
   sign(message: Uint8Array): Uint8Array;
-  /** X25519 public key derived from the seed, lowercase hex. Needed for voice. */
-  readonly dhPublicKey?: string;
-  /** X25519 shared secret with a peer's DH public key. Needed for voice. */
-  dh?(peerDhPublicKey: Uint8Array): Uint8Array;
   /**
-   * Present for a paired device: `publicKey` is then the device subkey and
-   * this cert, signed by the master, lets the hub resolve it to the shared
-   * canonical identity. Sent with every login.
+   * Present for a device of a controlled identity: the cert, signed by the
+   * controller, that links `publicKey` to the identity id. Sent with every
+   * login together with `controlChain`.
    */
   readonly subkeyCert?: SubkeyCert;
+  /** The control chain the cert verifies under, genesis first. */
+  readonly controlChain?: readonly ControlRecord[];
 }
 
 /**
- * Builds an Identity from a 32-byte Ed25519 seed (hex or bytes) that the
- * operator keeps in a file or environment variable. The SDK never sends the
- * seed anywhere; only signatures leave the process.
+ * A bare key from a 32-byte Ed25519 seed (hex or bytes): it signs in as
+ * itself, with no identity behind it, so it has no devices, no DMs and no
+ * home hub. A program that needs those holds an `IdentityKeys` instead.
  */
 export function identityFromSeed(seed: string | Uint8Array): Identity {
   const secret = typeof seed === "string" ? hexToBytes(seed.trim()) : Uint8Array.from(seed);
   if (secret.length !== 32) throw new TypeError("an Ed25519 seed is 32 bytes");
-  const publicKey = bytesToHex(ed25519.getPublicKey(secret));
-  // SHA-512(seed)[0..32], clamped: the scalar every Wavvon client derives.
-  const scalar = sha512(secret).slice(0, 32);
-  scalar[0]! &= 248;
-  scalar[31]! &= 127;
-  scalar[31]! |= 64;
   return {
-    publicKey,
+    publicKey: bytesToHex(ed25519.getPublicKey(secret)),
     sign: (message) => ed25519.sign(message, secret),
-    dhPublicKey: bytesToHex(x25519.getPublicKey(scalar)),
-    dh: (peer) => x25519.getSharedSecret(scalar, peer),
   };
 }
 
-const writeStr = (s: string): Uint8Array => {
-  const b = utf8(s);
-  const len = new Uint8Array(4);
-  new DataView(len.buffer).setUint32(0, b.length, true);
-  return concatBytes(len, b);
-};
-
-/** The bytes the master signs for a SubkeyCert (wire-format.md; pinned by the `subkey_cert` vector). */
+/** The bytes the controller signs for a SubkeyCert v2 (pinned by the `subkey_cert` vector). */
 export function subkeyCertSigningBytes(cert: Omit<SubkeyCert, "signature">): Uint8Array {
-  const count = new Uint8Array(4);
-  new DataView(count.buffer).setUint32(0, cert.fallback_hubs.length, true);
-  return concatBytes(
-    utf8("wavvon/subkey-cert/v1\0"),
-    writeStr(cert.master_pubkey),
-    writeStr(cert.subkey_pubkey),
-    writeStr(cert.device_label),
-    u64le(BigInt(cert.issued_at)),
-    cert.not_after === null ? new Uint8Array([0]) : concatBytes(new Uint8Array([1]), u64le(BigInt(cert.not_after))),
-    count,
-    ...cert.fallback_hubs.map(writeStr),
-  );
+  return subkeyCertSigningBytesV2(cert);
 }
 
 export interface DeviceIdentityOptions {
   /** The device subkey's 32-byte Ed25519 seed (hex or bytes). Never sent anywhere. */
   seed: string | Uint8Array;
-  /** The cert the master signed for this device's subkey. */
+  /** The cert the controller signed for this device's subkey. */
   subkeyCert: SubkeyCert;
-  /**
-   * The 32-byte X25519 DH secret scalar, hex or bytes. A paired device's DH
-   * key is not derived from its own seed: it is the master's, which the
-   * pairing flow hands over wrapped. Unwrap it and pass it here; omit it and
-   * the identity has no DH key (no voice).
-   */
-  dhScalar?: string | Uint8Array;
+  /** The chain the cert was issued under, genesis first. */
+  controlChain: readonly ControlRecord[];
 }
 
 /**
- * An Identity for a paired device: signs the challenge with the device
- * subkey and presents `subkeyCert`. The cert must name this seed's key and
- * carry a valid master signature; anything else is refused here rather than
- * left for the hub to turn into a silently different user.
+ * An Identity for a device of a controlled identity: signs the challenge with
+ * the subkey and presents the cert and the chain. The cert must name this
+ * seed's key, belong to the chain's identity and carry the signature of its
+ * era's controller; anything else is refused here rather than left for the
+ * hub to turn into a silently different user. Whether the cert is still live
+ * at the head is the hub's (and `IdentityKeys.load`'s) to judge.
  */
 export function deviceIdentity(opts: DeviceIdentityOptions): Identity {
   const base = identityFromSeed(opts.seed);
   const cert = opts.subkeyCert;
+  const chain = opts.controlChain;
   if (cert.subkey_pubkey !== base.publicKey) throw new TypeError("the subkey cert names a different device key");
-  let valid: boolean;
-  try {
-    valid = ed25519.verify(hexToBytes(cert.signature), subkeyCertSigningBytes(cert), hexToBytes(cert.master_pubkey));
-  } catch {
-    valid = false;
+  if (!chain.length || chain[0]!.identity_id !== cert.identity_id) throw new TypeError("the control chain is for another identity");
+  const controller = chain[cert.control_seq]?.controller_pubkey;
+  if (!controller || !verifySig(controller, subkeyCertSigningBytes(cert), cert.signature)) {
+    throw new TypeError("the subkey cert is not signed by its era's controller");
   }
-  if (!valid) throw new TypeError("the subkey cert's master signature does not verify");
-  const out: Identity = { publicKey: base.publicKey, sign: base.sign, subkeyCert: cert };
-  if (opts.dhScalar === undefined) return out;
-  const scalar = typeof opts.dhScalar === "string" ? hexToBytes(opts.dhScalar.trim()) : Uint8Array.from(opts.dhScalar);
-  if (scalar.length !== 32) throw new TypeError("an X25519 scalar is 32 bytes");
-  return {
-    ...out,
-    dhPublicKey: bytesToHex(x25519.getPublicKey(scalar)),
-    dh: (peer) => x25519.getSharedSecret(scalar, peer),
-  };
+  return { publicKey: base.publicKey, sign: base.sign, subkeyCert: cert, controlChain: chain };
 }
 
 /**
@@ -170,8 +135,8 @@ export interface Session {
 export interface CertificationContext {
   /** The key `/auth/verify` presents: the device key for a paired device. */
   publicKey: string;
-  /** The master a paired device belongs to, else the key itself. Certificates are issued to it. */
-  masterPubkey: string;
+  /** The identity a device belongs to, else the key itself. Certificates are issued to it. */
+  identityId: string;
   /** The origin the login goes to (the hub, or its farm). */
   authUrl: string;
 }
@@ -226,7 +191,7 @@ export async function authenticate(
     typeof opts.certifications === "function"
       ? await opts.certifications({
           publicKey: identity.publicKey,
-          masterPubkey: identity.subkeyCert?.master_pubkey ?? identity.publicKey,
+          identityId: identity.subkeyCert?.identity_id ?? identity.publicKey,
           authUrl: base,
         })
       : opts.certifications;
@@ -259,13 +224,16 @@ export async function authenticate(
       verifyBody.security_level = opts.securityLevel;
       verifyBody.security_nonce = opts.securityNonce ?? 0;
     }
-    if (identity.subkeyCert) verifyBody.subkey_cert = identity.subkeyCert;
+    if (identity.subkeyCert) {
+      verifyBody.subkey_cert = identity.subkeyCert;
+      if (identity.controlChain?.length) verifyBody.control_chain = identity.controlChain;
+    }
     if (opts.challengeToken !== undefined) verifyBody.challenge_token = opts.challengeToken;
     if (opts.allianceVoiceGrant !== undefined) verifyBody.alliance_voice_grant = opts.allianceVoiceGrant;
     return post("/auth/verify", verifyBody, signal);
   }, opts.retry);
 
-  if (!res.ok || isTransientStatus(res.status)) throw new HubError(res.status, await res.text());
+  if (!res.ok || isTransientStatus(res.status)) throw new HubError(res.status, await res.text(), res.headers);
   const body = (await res.json()) as { token: string; scope?: string; canonical_pubkey?: string };
   return {
     token: body.token,

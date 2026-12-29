@@ -82,7 +82,7 @@ A fuller one is [examples/echo-bot.mjs](examples/echo-bot.mjs).
 | Client listing, and a `wavvon publish` command | `publishClientListing`, `unpublishClientListing`, `npx @wavvon/sdk publish` |
 | Mini-app host | `EventStream.announceApp`, `dismissApp`, `sendMiniAppMessage` |
 | Voice: join a room, send and receive end-to-end encrypted Opus | `client.joinVoice(channelId)` -> `Voice` |
-| DH key publish, verified and pinned peer keys | `publishDhKey`, `peerDhKey`, `acceptDhKey` |
+| Multi-device E2E DMs: one key per device, verified device lists, notices | `client.devices()` -> `Devices`, `client.dms()` -> `Dms` |
 
 ## Building a full client
 
@@ -91,12 +91,13 @@ Besides programs, the SDK carries what a user-facing client needs from the login
 ```js
 const client = new WavvonClient({
   hubUrl,
-  identity: deviceIdentity({ seed, subkeyCert, dhScalar }), // a paired device; or seed: for an ordinary identity
+  identity: keys,                                          // IdentityKeys: presents its cert and the control chain
+  keyStore,                                                // persisted: this install's device DM key, pins and sessions
   hubPublicKey,                                            // follow an endorsed key rotation, refuse a stranger
   session: stored,                                         // adopt a stored token: no login until it dies
   capabilities: storedCaps,                                // /info capabilities already read: no /info until hub_updated
   onSession: (s) => persist(s),                            // every token the client obtains itself
-  certifications: (ctx) => gatherFor(ctx.masterPubkey),    // called once per login
+  certifications: (ctx) => gatherFor(ctx.identityId),      // called once per login
   securityNonce, securityLevel,                            // from solveSecurityLevel(pubkey, level)
 });
 client.session; // { token, scope, canonicalPubkey }
@@ -104,6 +105,48 @@ client.session; // { token, scope, canonicalPubkey }
 
 `/auth/*` goes to `/info.farm_url` when it shares the hub origin (a paired device always logs in at the hub).
 The verify request also takes `challengeToken` and `allianceVoiceGrant`.
+
+## Identity: master, linked devices, recovery
+
+An identity's id is the public half of a one-time genesis key. Which key acts
+for it is the **control chain**: signed, hash-linked records the SDK checks on
+every read (`ControlChain`, `readControlChain`). One device holds the
+controller key and is the **master**; every other device is **linked** and
+signs only as itself. The design is
+[identity-control.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/identity-control.md).
+
+```ts
+const keys = await IdentityKeys.create({ deviceLabel: "laptop" }); // this device is the master
+save(keys.toJSON());                                              // the key file: persist it, never send it
+const client = new WavvonClient({ hubUrl, identity: keys });
+await client.login();                                             // presents the cert and the chain
+
+await publishHomeHubs(keys, ["https://home.example"]);            // nothing is chosen for the user
+const host = await createPairingOffer(keys, ["https://home.example"]); // link a device (master only)
+```
+
+Nothing is automatic: the SDK never designates a home hub, never publishes a
+policy and never transfers on its own. The program calls the action.
+
+| What | Who | Call |
+| --- | --- | --- |
+| Name the home hubs | master | `publishHomeHubs(keys, hubs)` |
+| Link a device | master + new device | `createPairingOffer`, `awaitPairingClaim`, `approvePairing` / `claimPairing`, `awaitPairingComplete` |
+| Unlink a device | master | `client.devices().unlink(subkey)` or `revokeDevice(keys, subkey, hubs)` |
+| Remove this device | any device | `client.devices().retire()` |
+| Idle limit of a linked device | master | `client.devices().setIdleDays(deviceId, days)` |
+| Move the master role | linked device, then master | `offerToBecomeMaster`, `controllerCandidates`, `transferControl` |
+| Follow the chain | any device | `refreshControl(keys, hubs)` (or `keys.adoptChain`) |
+| Guardians | master | `RecoveryPhrase`, `enrolRecoveryTotp`, `startPasskeyRegistration`, `friendGuardian` + `putRecoveryFriends`, `adminFactor`, then `publishRecoveryPolicy` (`recoveryPolicyWarnings` first); it also moves the master to a new controller key, so save the key file on its change |
+| Recover a lost identity | new device | `startRecovery` (`recoveryPolicies` lists the policies it can start `from`: the live one, and those replaced in the last 30 days, which need every guardian), `RecoveryAttempt.provePhrase/proveTotp/passkeyPages`, `complete` |
+| Stop a recovery | master | `cancelRecovery(keys, requestHash, hubs)` on `identity_recovery_requested` |
+| Be a guardian | a friend, a hub admin | `acceptGuardianRole`, `approveAsFriend`; `listAdminRecoveryRequests`, `decideAdminRecovery` |
+
+A program is a one-device master with no recovery:
+`IdentityKeys.createProgram()`, then name its home hub explicitly. Peers are
+pinned by identity id, chain sequence and head hash: a hub serving an older
+chain is refused (`ControlRollbackError`), two transfers from one head block
+the conversation (`IdentityConflictError`), a recovery is shown as a notice.
 
 ## Listing a program in the directory
 
@@ -136,6 +179,12 @@ directory keeps only the newest listing per key. A refusal (bad field, wrong
 signature, an older `listedAt`) throws `DirectoryError` with the reason the
 directory gave; 429 and 5xx are retried like hub calls. See
 [examples/publish-listing.mjs](examples/publish-listing.mjs).
+
+An `IdentityKeys` (a controlled identity) is filed under its identity id:
+the listing carries the control chain and is signed by the controller key,
+so only the master device publishes or removes it; a linked device gets
+`NotMasterError` before anything is sent. `listingSigner` says which key
+signs and which id the listing is filed under.
 
 ## Publishing from the command line
 
@@ -195,7 +244,6 @@ Options of `joinVoice(channelId, opts)`:
   a socket of its own, and `leave()` leaves it open.
 - `transport`: `"auto"` (default: `RTCPeerConnection` when the global exists,
   werift otherwise), `"browser"`, `"werift"`, or any `VoiceTransport`.
-- `publishAs`: the signer for the DH key record (a paired device seated under its master).
 
 Room operations on `Voice`: `startWhisper(targets)`, `stopWhisper()`,
 `setWhisperOptout(on)`, `setSelfState(muted, deafened)`, `raiseHand()`,
@@ -209,13 +257,38 @@ your hub, logs in at the owning hub as a voice-only visitor on a socket of its
 own, and returns a `Voice` for that room. Both hubs need `voice.alliance`.
 
 The SDK owns key distribution and rotation, pacing, the replay watermark and
-the position rate limit; mute, deafen, moves and a changed DH key are the
+the position rate limit; mute, deafen, moves and a changed device key are the
 program's to decide (`setMuted`, `setDeafened`, `move_requested`,
 `key_skipped`). Only 20 ms Opus packets are accepted: there is no PCM
-encoder, so bring your own (or pass through an Ogg Opus source). Peer DH keys
-are pinned in memory; pass `dhPins` (anything with `get` and `set`) to keep
-them across restarts. The design is
+encoder, so bring your own (or pass through an Ogg Opus source). Sender keys
+are wrapped to the device key each listener joined with, checked against the
+pins in the client's `keyStore` (in memory unless you pass one). The design is
 [sdk-voice.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/sdk-voice.md).
+
+## Direct messages
+
+Every device of a user reads and writes every conversation. Each install holds
+its own random X25519 device key in the client's `keyStore` (persist it, or the
+program is a new device on every start):
+
+```ts
+const client = new WavvonClient({ hubUrl, identity, keyStore: myStore });
+await client.devices().start(client.connect()); // publish on every home hub, report use daily, follow dm_devices_changed
+client.devices().onEvent((e) => {});            // device_added, device_key_changed, identity_changed, identity_conflict, device_detached, ...
+await client.devices().setIdleDays(deviceId, 30); // master only, per linked device: 7, 30, 90, 180, 365, or 0 for never; none is signed unless you call it
+
+const dms = client.dms();
+const conv = await dms.createConversation(peerPubkey);
+await dms.sendText(conv.id, "hi");              // sealed once, one slot per device of both users
+for (const m of await dms.messages(conv.id)) console.log(m.content?.content ?? m.error?.kind);
+```
+
+A device whose key changed is left out until `acceptDeviceKey`; a peer whose
+chain forked into two transfers blocks the conversation until `acceptIdentityHead`.
+`send` never falls back to plaintext. Pairing can hand the new device the
+history (`approvePairing({ history: await dms.exportHistory() })`, then
+`dms.importHistory(paired.history)`). The design is
+[multi-device-dms.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/multi-device-dms.md).
 
 ## Screen share and camera
 
@@ -238,6 +311,7 @@ events.on("screen_share_started", async (s) => {
 // Before joining the voice room: the hub lists the open cameras once, at join.
 const cameras = new CameraMesh(events, channelId, {
   publicKey,                                         // the key the hub seats you under
+  onCameras: (keys) => {},                           // whose camera is on: `cameras.watch(key)` opens one
   onStream: (key, stream) => {},
   onGone: (key) => {},
   onRefused: (message) => {},                        // the camera is already off again
@@ -247,10 +321,12 @@ cameras.enable(await navigator.mediaDevices.getUserMedia({ video: true }));
 
 `events` is the client's `EventStream`. A program that owns its socket passes a
 `send` function instead and feeds the hub's messages to `handle`. Screen shares go
-through the hub; cameras are peer to peer, and find each other through Google's
+through the hub; cameras are peer to peer, so opening one shows each side the
+other's address and happens only when a program calls `watch`. They need
+`voice.camera.request`, and find each other through Google's
 public STUN server unless you pass `iceServers`. A new socket holds none of the
-old one's shares and views: start them again after a reconnect. A camera comes back
-by itself once the room is joined again.
+old one's shares and views: start them again after a reconnect. A camera, and
+those you watch, come back by themselves once the room is joined again.
 
 ## Capabilities each feature needs
 

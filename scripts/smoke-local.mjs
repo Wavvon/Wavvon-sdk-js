@@ -50,7 +50,7 @@ const hub = spawn(bin, [], {
     WAVVON_VOICE_UDP_PORT: String(httpPort + 1),
     WAVVON_PUBLIC_URL: hubUrl,
     WAVVON_OWNER_PUBKEY: owner.identity.publicKey,
-    WAVVON_WEB_CLIENT_DIR: "",
+    WAVVON_WEB_CLIENT: "",
   },
 });
 hub.stdout.on("data", (b) => log.push(String(b)));

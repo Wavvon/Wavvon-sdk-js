@@ -13,21 +13,34 @@ import { describe, expect, it } from "vitest";
 import { bytesToHex, hexToBytes, utf8 } from "../src/bytes.js";
 import {
   authChallengeSigningBytes,
-  dhKeySigningBytes,
-  verifyDhKeyRecord,
+  buildDeviceIdlePolicy,
+  buildDeviceKeyRecord,
+  buildDeviceRetirement,
   deriveNonce,
-  dmEnvelopeSigningBytes,
-  dmKeyV1,
-  drEnvelopeSigningBytes,
+  deviceDhPublic,
+  deviceIdlePolicySigningBytes,
+  deviceKeyRecordSigningBytes,
+  deviceRetirementSigningBytes,
+  dmV3BodyOpen,
+  dmV3BodySeal,
+  dmV3SigningBytes,
+  dmV3SlotOpen,
+  dmV3SlotSeal,
   drInitiator,
-  drOpen,
+  drNextSendKey,
+  drReceive,
   drResponder,
+  drRootKey,
   federatedPlaintextDmSigningBytes,
   federatedPlaintextDmV2SigningBytes,
-  kdfCk,
   kdfRk,
-  openDmV1,
-  verifyDmEnvelope,
+  ratchetKeyFrom,
+  unwrapBlobKey,
+  verifyDeviceIdlePolicy,
+  verifyDeviceKeyRecord,
+  verifyDeviceRetirement,
+  verifyDmEnvelopeV3,
+  wrapBlobKeyWith,
   voiceKeyUnwrap,
   voiceKeyWrap,
   voicePacketOpen,
@@ -35,10 +48,13 @@ import {
   identityFromSeed,
   outgoingWebhookSigningKey,
   subkeyCertSigningBytes,
+  verifyControlChain,
   verifyDispatch,
+  type SubkeyCert,
   verifyOutgoingWebhook,
   webhookDeliverySigningBytes,
 } from "../src/index.js";
+import { vectorChain } from "./controlVectors.js";
 
 const path = resolve(process.env.WAVVON_WIRE_VECTORS ?? "../../server/crates/identity/wire-vectors.json");
 const present = existsSync(path);
@@ -139,26 +155,12 @@ describe.runIf(present)("tier-1 conformance (wire-vectors.json)", () => {
     expect(event.type).toBe("hub_event");
   });
 
-  it("master_dh_pubkey: seed to X25519", () => {
-    const v = vector("master_dh_pubkey");
-    expect(identityFromSeed(v.inputs.seed).dhPublicKey).toBe(v.dh_pubkey);
-  });
-
-  it("dh_key_record: signing bytes, signature, verification", () => {
-    const v = vector("dh_key_record");
-    const bytes = dhKeySigningBytes(v.inputs.pubkey, v.inputs.dh_pubkey);
-    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
-    expect(bytesToHex(identityFromSeed(v.inputs.signer_seed).sign(bytes))).toBe(v.signature);
-    expect(verifyDhKeyRecord(v.inputs.pubkey, v.inputs.dh_pubkey, v.signature)).toBe(true);
-    expect(verifyDhKeyRecord(v.inputs.pubkey, v.inputs.pubkey, v.signature)).toBe(false);
-  });
-
-  it("voice_key_wrap: wrap, and unwrap on the recipient side", () => {
-    const v = vector("voice_key_wrap");
-    const sender = identityFromSeed(v.inputs.sender_seed);
-    const recipient = identityFromSeed(v.inputs.recipient_seed);
+  it("voice_key_wrap_v2: wrap between two device keys, and unwrap on the recipient device", () => {
+    const v = vector("voice_key_wrap_v2");
+    const a = hexToBytes(v.inputs.sender_device_scalar);
+    const b = hexToBytes(v.inputs.recipient_device_scalar);
     const ct = voiceKeyWrap(
-      sender.dh!(hexToBytes(recipient.dhPublicKey!)),
+      x25519.getSharedSecret(a, x25519.getPublicKey(b)),
       v.inputs.channel_id,
       hexToBytes(v.inputs.sender_key),
       hexToBytes(v.inputs.nonce_salt),
@@ -166,12 +168,7 @@ describe.runIf(present)("tier-1 conformance (wire-vectors.json)", () => {
       hexToBytes(v.inputs.wrap_nonce),
     );
     expect(bytesToHex(ct)).toBe(v.ciphertext);
-    const k = voiceKeyUnwrap(
-      recipient.dh!(hexToBytes(sender.dhPublicKey!)),
-      v.inputs.channel_id,
-      hexToBytes(v.ciphertext),
-      hexToBytes(v.inputs.wrap_nonce),
-    );
+    const k = voiceKeyUnwrap(x25519.getSharedSecret(b, x25519.getPublicKey(a)), v.inputs.channel_id, hexToBytes(v.ciphertext), hexToBytes(v.inputs.wrap_nonce));
     expect(bytesToHex(k.senderKey)).toBe(v.inputs.sender_key);
     expect(bytesToHex(k.nonceSalt)).toBe(v.inputs.nonce_salt);
     expect(k.keyId).toBe(v.inputs.key_id);
@@ -192,7 +189,7 @@ describe.runIf(present)("tier-1 conformance (wire-vectors.json)", () => {
 });
 
 describe.runIf(present)("full-client conformance (wire-vectors.json)", () => {
-  it("subkey_cert: signing bytes and master signature", () => {
+  it("subkey_cert: signing bytes and the controller signature", () => {
     const file = JSON.parse(readFileSync(path, "utf8")) as VectorFile;
     const v = resolveRefs(file.vectors.subkey_cert!, file.fixtures) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
     const bytes = subkeyCertSigningBytes(v.inputs);
@@ -206,36 +203,6 @@ describe.runIf(present)("full-client conformance (wire-vectors.json)", () => {
   };
   const sign = (seed: string, bytes: Uint8Array) => bytesToHex(identityFromSeed(seed).sign(bytes));
 
-  it("dm_envelope: signing bytes and signature", () => {
-    const v = vector("dm_envelope");
-    const i = v.inputs;
-    const bytes = dmEnvelopeSigningBytes(i.conversation_id, i.ciphertext, i.nonce, i.sender_dh_pubkey);
-    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
-    expect(sign(i.signer_seed, bytes)).toBe(v.signature);
-  });
-
-  it("dr_envelope: signing bytes and signature, and verification", () => {
-    const v = vector("dr_envelope");
-    const i = v.inputs;
-    const bytes = drEnvelopeSigningBytes(i.conversation_id, i.message_index, i.prev_count, i.ciphertext, i.dh_pubkey);
-    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
-    expect(sign(i.signer_seed, bytes)).toBe(v.signature);
-    const env = {
-      sender_pubkey: identityFromSeed(i.signer_seed).publicKey,
-      conv_id: i.conversation_id,
-      ciphertext_hex: i.ciphertext,
-      nonce_hex: "",
-      dh_pubkey_hex: i.dh_pubkey,
-      signature_hex: v.signature,
-      v: 2,
-      message_index: i.message_index,
-      prev_count: i.prev_count,
-    };
-    expect(verifyDmEnvelope(i.conversation_id, env, env.sender_pubkey)).toBe(true);
-    expect(verifyDmEnvelope(i.conversation_id, { ...env, message_index: 8 }, env.sender_pubkey)).toBe(false);
-    expect(verifyDmEnvelope("other", env, env.sender_pubkey)).toBe(false);
-  });
-
   it("federated_plaintext_dm and v2: signing bytes and signature", () => {
     const v1 = vector("federated_plaintext_dm");
     const b1 = federatedPlaintextDmSigningBytes(v1.inputs.conversation_id, v1.inputs.kind, v1.inputs.content);
@@ -248,53 +215,165 @@ describe.runIf(present)("full-client conformance (wire-vectors.json)", () => {
     expect(sign(i.signer_seed, b2)).toBe(v2.signature);
   });
 
-  it("dm_key_v1: key, ciphertext and receive", () => {
-    const v = vector("dm_key_v1");
-    const alice = identityFromSeed(v.inputs.alice_seed);
-    const bob = identityFromSeed(v.inputs.bob_seed);
-    const shared = bob.dh!(hexToBytes(alice.dhPublicKey!));
-    expect(bytesToHex(dmKeyV1(shared, v.inputs.conversation_id))).toBe(v.key);
-    expect(bytesToHex(gcm(hexToBytes(v.key), hexToBytes(v.inputs.nonce)).encrypt(utf8(v.inputs.plaintext)))).toBe(v.ciphertext);
-    const opened = openDmV1(shared, v.inputs.conversation_id, v.inputs.nonce, v.ciphertext);
-    expect(new TextDecoder().decode(opened)).toBe(v.inputs.plaintext);
+  const chainOf = (n: number) => verifyControlChain(vector("control_genesis").inputs.identity_id, vectorChain().slice(0, n));
+  const cert = () => {
+    const c = vector("subkey_cert");
+    const body = { ...c.inputs };
+    delete body.signer_seed;
+    return { ...body, signature: c.signature } as SubkeyCert;
+  };
+  const deviceRecord = () => {
+    const d = vector("device_dh_key");
+    return {
+      identity_id: d.inputs.identity_id,
+      device_id: d.inputs.device_id,
+      signer_pubkey: d.inputs.signer_pubkey,
+      dh_pubkey_hex: d.inputs.dh_pubkey,
+      label: d.inputs.label,
+      issued_at: d.inputs.issued_at,
+      signer_cert: cert(),
+      signature: d.signature,
+    };
+  };
+
+  it("device_dh_key: signing bytes, signature, and the record verifies through its cert and the chain", async () => {
+    const v = vector("device_dh_key");
+    const i = v.inputs;
+    const bytes = deviceKeyRecordSigningBytes(i.identity_id, i.device_id, i.signer_pubkey, i.dh_pubkey, i.label, i.issued_at);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    expect(sign(i.signer_seed, bytes)).toBe(v.signature);
+    const record = buildDeviceKeyRecord({
+      signer: identityFromSeed(i.signer_seed),
+      cert: cert(),
+      deviceId: i.device_id,
+      dhPubkeyHex: i.dh_pubkey,
+      label: i.label,
+      issuedAt: i.issued_at,
+    });
+    expect(record.signature).toBe(v.signature);
+    const era1 = await chainOf(2);
+    expect(verifyDeviceKeyRecord(record, era1)).toBe(true);
+    expect(verifyDeviceKeyRecord({ ...record, label: "phone" }, era1)).toBe(false);
+    expect(verifyDeviceKeyRecord({ ...record, signer_cert: { ...cert(), signature: v.signature } }, era1)).toBe(false);
+    // A recovery leaves every old record without a valid cert.
+    expect(verifyDeviceKeyRecord(record, await chainOf(3))).toBe(false);
+    expect(deviceDhPublic(vector("dr_session_v3").inputs.alice_device_scalar)).toBe(i.dh_pubkey);
   });
 
-  describe("dr_session", () => {
-    const v = vector("dr_session");
+  it("device_retire: signing bytes, the head controller's and the device's own signature", async () => {
+    const v = vector("device_retire");
     const i = v.inputs;
-    const alice = identityFromSeed(i.alice_seed);
-    const bob = identityFromSeed(i.bob_seed);
-    const aliceEph = hexToBytes(i.alice_eph_secret);
-    const bobEph = hexToBytes(i.bob_eph_secret);
-    const key = (priv: Uint8Array) => ({ priv, pub: x25519.getPublicKey(priv) });
+    const bytes = deviceRetirementSigningBytes(i.identity_id, i.control_seq, i.device_id, i.retired_at);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    expect(sign(i.signer_seed, bytes)).toBe(v.signature);
+    expect(sign(i.device_signer_seed, bytes)).toBe(v.signature_by_device);
+    const byController = buildDeviceRetirement(identityFromSeed(i.signer_seed), i.identity_id, i.control_seq, i.device_id, i.retired_at);
+    const byDevice = buildDeviceRetirement(identityFromSeed(i.device_signer_seed), i.identity_id, i.control_seq, i.device_id, i.retired_at);
+    const era1 = await chainOf(2);
+    expect(byController.signature).toBe(v.signature);
+    expect(verifyDeviceRetirement(byController, era1)).toBe(true);
+    expect(verifyDeviceRetirement(byDevice, era1, deviceRecord())).toBe(true);
+    expect(verifyDeviceRetirement(byDevice, era1)).toBe(false);
+    expect(verifyDeviceRetirement(byController, await chainOf(3))).toBe(false);
+  });
+
+  it("device_idle: signing bytes and the controller's signature, live while carried", async () => {
+    const v = vector("device_idle");
+    const i = v.inputs;
+    const bytes = deviceIdlePolicySigningBytes(i.identity_id, i.control_seq, i.device_id, i.max_idle_days, i.sequence, i.issued_at);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    const policy = buildDeviceIdlePolicy(identityFromSeed(i.signer_seed), i.identity_id, i.control_seq, i.device_id, i.max_idle_days, i.sequence, i.issued_at);
+    expect(policy.signature).toBe(v.signature);
+    expect(verifyDeviceIdlePolicy(policy, await chainOf(1))).toBe(true);
+    // The transfer carries it; the recovery does not.
+    expect(verifyDeviceIdlePolicy(policy, await chainOf(2))).toBe(true);
+    expect(verifyDeviceIdlePolicy(policy, await chainOf(3))).toBe(false);
+    expect(verifyDeviceIdlePolicy({ ...policy, max_idle_days: 7 }, await chainOf(1))).toBe(false);
+  });
+
+  it("dm_envelope_v3: body, slots, signing bytes (slots sorted) and signature", () => {
+    const v = vector("dm_envelope_v3");
+    const i = v.inputs;
+    const k = hexToBytes(i.message_key);
+    const body = dmV3BodySeal(k, hexToBytes(i.body_nonce), i.conversation_id, i.message_id, utf8(i.plaintext));
+    expect(bytesToHex(body)).toBe(v.body_ciphertext);
+    expect(new TextDecoder().decode(dmV3BodyOpen(k, hexToBytes(i.body_nonce), i.conversation_id, i.message_id, body))).toBe(i.plaintext);
+    expect(() => dmV3BodyOpen(k, hexToBytes(i.body_nonce), i.conversation_id, "another-id", body)).toThrow();
+    const slots = (i.slots as { device_id: string; dh_pubkey: string; message_index: number; prev_count: number; message_key: string }[]).map((s, n) => {
+      const ct = dmV3SlotSeal(hexToBytes(s.message_key), k);
+      expect(bytesToHex(ct)).toBe(v.slot_key_ciphertexts[n]);
+      expect(bytesToHex(dmV3SlotOpen(hexToBytes(s.message_key), ct))).toBe(i.message_key);
+      return { device_id: s.device_id, dh_pubkey_hex: s.dh_pubkey, message_index: s.message_index, prev_count: s.prev_count, key_ct_hex: bytesToHex(ct) };
+    });
+    const bytes = dmV3SigningBytes(i.conversation_id, i.message_id, i.sender_device_id, i.body_nonce, v.body_ciphertext, slots);
+    expect(bytesToHex(bytes)).toBe(v.signing_bytes);
+    expect(bytesToHex(dmV3SigningBytes(i.conversation_id, i.message_id, i.sender_device_id, i.body_nonce, v.body_ciphertext, [...slots].reverse()))).toBe(v.signing_bytes);
+    expect(sign(i.signer_seed, bytes)).toBe(v.signature);
+    const signer = identityFromSeed(i.signer_seed).publicKey;
+    const env = {
+      v: 3 as const,
+      conv_id: i.conversation_id,
+      message_id: i.message_id,
+      sender_pubkey: signer,
+      sender_device_id: i.sender_device_id,
+      body_nonce_hex: i.body_nonce,
+      body_ct_hex: v.body_ciphertext,
+      slots,
+      signature_hex: v.signature,
+    };
+    expect(verifyDmEnvelopeV3(i.conversation_id, env, signer)).toBe(true);
+    expect(verifyDmEnvelopeV3(i.conversation_id, { ...env, slots: slots.slice(1) }, signer)).toBe(false);
+  });
+
+  describe("dr_session_v3", () => {
+    const v = vector("dr_session_v3");
+    const i = v.inputs;
+    const a = hexToBytes(i.alice_device_scalar);
+    const b = hexToBytes(i.bob_device_scalar);
+    const aliceEph = ratchetKeyFrom(hexToBytes(i.alice_eph_secret));
+    const bobEph = ratchetKeyFrom(hexToBytes(i.bob_eph_secret));
 
     it("the initiator derives the vector's keys", () => {
-      const s = drInitiator(alice.dh!, hexToBytes(bob.dhPublicKey!), i.conversation_id, key(aliceEph));
+      expect(bytesToHex(drRootKey(a, x25519.getPublicKey(b), i.conversation_id))).toBe(v.rk0);
+      expect(bytesToHex(drRootKey(b, x25519.getPublicKey(a), i.conversation_id))).toBe(v.rk0);
+      const s = drInitiator(a, x25519.getPublicKey(b), i.conversation_id, aliceEph);
       expect(s.rk).toBe(v.alice_rk);
       expect(s.cks).toBe(v.alice_cks);
       expect(s.dhsPub).toBe(v.alice_eph_pub);
-      const [mk, next] = kdfCk(hexToBytes(s.cks!));
-      expect(bytesToHex(mk)).toBe(v.message_key);
-      expect(bytesToHex(deriveNonce(mk))).toBe(v.nonce);
-      expect(bytesToHex(next)).toBe(v.next_cks);
-      expect(bytesToHex(gcm(mk, deriveNonce(mk)).encrypt(utf8(i.plaintext)))).toBe(v.ciphertext);
+      const step = drNextSendKey(s);
+      expect(bytesToHex(step.messageKey)).toBe(v.message_key);
+      expect(bytesToHex(deriveNonce(step.messageKey))).toBe(v.nonce);
+      expect(step.session.cks).toBe(v.next_cks);
+      expect(bytesToHex(gcm(step.messageKey, deriveNonce(step.messageKey)).encrypt(utf8(i.plaintext)))).toBe(v.ciphertext);
     });
 
     it("the responder opens message 0, then its reply is opened by the initiator", () => {
-      const sBob = drResponder(bob.dh!, hexToBytes(alice.dhPublicKey!), i.conversation_id, v.alice_eph_pub, key(bobEph));
+      const openWith = (ct: string) => (mk: Uint8Array) => new TextDecoder().decode(gcm(mk, deriveNonce(mk)).decrypt(hexToBytes(ct)));
+      const sBob = drResponder(b, x25519.getPublicKey(a), i.conversation_id, v.alice_eph_pub, bobEph);
       expect(sBob.rk).toBe(v.bob_rk);
       expect(sBob.ckr).toBe(v.bob_ckr);
       expect(sBob.cks).toBe(v.bob_cks);
-      const r = drOpen(sBob, v.alice_eph_pub, 0, 0, hexToBytes(v.ciphertext));
-      expect(new TextDecoder().decode(r.plaintext)).toBe(i.plaintext);
+      const r = drReceive(sBob, v.alice_eph_pub, 0, 0, openWith(v.ciphertext));
+      expect(r.value).toBe(i.plaintext);
       expect(r.session.ckr).toBe(v.next_cks);
+      const reply = drNextSendKey(sBob);
+      expect(bytesToHex(reply.messageKey)).toBe(v.reply_message_key);
 
-      const sAlice = drInitiator(alice.dh!, hexToBytes(bob.dhPublicKey!), i.conversation_id, key(aliceEph));
-      const reply = drOpen(sAlice, v.bob_eph_pub, 0, 0, hexToBytes(v.reply_ciphertext));
-      expect(new TextDecoder().decode(reply.plaintext)).toBe(i.reply_plaintext);
-      const [stepRk, stepCkr] = kdfRk(hexToBytes(v.alice_rk), x25519.getSharedSecret(aliceEph, hexToBytes(v.bob_eph_pub)));
+      const sAlice = drInitiator(a, x25519.getPublicKey(b), i.conversation_id, aliceEph);
+      const back = drReceive(sAlice, v.bob_eph_pub, 0, 0, openWith(v.reply_ciphertext));
+      expect(back.value).toBe(i.reply_plaintext);
+      const [stepRk, stepCkr] = kdfRk(hexToBytes(v.alice_rk), x25519.getSharedSecret(aliceEph.priv, hexToBytes(v.bob_eph_pub)));
       expect(bytesToHex(stepRk)).toBe(v.reply_step_rk);
       expect(bytesToHex(stepCkr)).toBe(v.reply_step_ckr);
     });
+  });
+
+  it("history_wrap: the history key wrapped like the prefs key, and the bundle hash", () => {
+    const v = vector("history_wrap");
+    const i = v.inputs;
+    expect(wrapBlobKeyWith(hexToBytes(i.history_key), i.recipient_pubkey, hexToBytes(i.eph_secret), hexToBytes(i.nonce))).toBe(v.wrapped_history_key_hex);
+    expect(bytesToHex(sha256(hexToBytes(i.bundle_ciphertext)))).toBe(v.history_sha256);
+    const subkeySeed = (JSON.parse(readFileSync(path, "utf8")) as VectorFile).fixtures.subkey_seed!;
+    expect(bytesToHex(unwrapBlobKey(v.wrapped_history_key_hex, subkeySeed))).toBe(i.history_key);
   });
 });

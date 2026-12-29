@@ -15,12 +15,13 @@ import {
 } from "../src/index.js";
 
 // Shared with the desktop's backup.rs / archive.rs: both sides assert these exact envelopes.
+// Under identity control the backup carries the identity id and home hubs, no key.
 const SALT = hexToBytes("000102030405060708090a0b0c0d0e0f");
 const NONCE = hexToBytes("101112131415161718191a1b");
 const PASSPHRASE = "correct horse battery staple";
-const ACCOUNT = { label: "test-account", secret_key_hex: "a1".repeat(32) };
+const ACCOUNT = { label: "test-account", identity_id: "a1".repeat(32), home_hubs: ["https://hub.example"] };
 const BACKUP_CIPHERTEXT =
-  "Z09hWEMqmbrPQD9lNMlEFy9pan5hNuegXFeJ2AmOE+YR2F/ghRqpwup+yNHFfVh55NxxC3ebPnQ2udg+wbHqgkRmRr6FmmMZgpUCPpSHuiKQrKd5/zyTgWWpW95UD0UnvH1etfgvvKBnKdO/ADl+5gsyBEb8Upi1FTwHnw==";
+  "Z09hWEMqmbrPQD9lNMlEFy9pan5hNuegXE2I3hWfDs0D4k/bz0XzgeE9mIGVLQgptIwhWyfLbiRm6YhukeG60hQ2Fu7VyjNJ0sVSbsTX6nLA/Pcpr2zD0TX5C44EXxV37C0O5ah/7LMqOpmtbLusfPBPFiRNHqV6kFbJW/hUjo1K30kslipvTT3VwIBFmh33de6A1ZuSgcy+9mtoOQ==";
 const ARCHIVE_PLAINTEXT = '{"kind":"full-archive","version":1,"drafts":{"hub/chan":"héllo"}}';
 const ARCHIVE_CIPHERTEXT =
   "Z09mUE8r16LXBD5sK5AIBC9ibH1qYOmuCEGeyBKECZtAjAqdiQ2whqQvi9rfblE958JzUnfEfX914HqmzOzkkVgqoN0g34v3b+vz7Z/m70IWjA==";

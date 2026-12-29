@@ -170,70 +170,127 @@ describe("StreamRtc", () => {
 describe("CameraMesh", () => {
   function mesh(publicKey: string) {
     const seen: string[] = [];
+    const cameras: string[][] = [];
     const m = new CameraMesh(send, "room", {
       publicKey,
       peer,
+      onCameras: (keys) => cameras.push(keys),
       onStream: (k) => seen.push(`+${k}`),
       onGone: (k) => seen.push(`-${k}`),
     });
-    return { m, seen };
+    return { m, seen, cameras };
   }
-  const offers = () => sent.filter((f) => f.type === "video_offer").map((f) => f.to_pubkey);
+  const requests = () => sent.filter((f) => f.type === "video_request").map((f) => [f.to_pubkey, f.watch]);
+  const offered = (from: string) => ({ type: "video_offer_in", channel_id: "room", from_pubkey: from, to_pubkey: "b", sdp: "theirs" });
+  const asked = (from: string, watch = true) => ({ type: "video_request_in", channel_id: "room", from_pubkey: from, to_pubkey: "b", watch });
 
-  it("offers only to larger keys, and only once its own camera is on", async () => {
-    const { m } = mesh("b");
-    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a", "b", "c"] });
-    expect(sent).toEqual([]);
+  it("only names the cameras that are on: nothing connects until one is watched", async () => {
+    const { m, cameras } = mesh("b");
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a", "b"] });
     m.enable(media("video"));
-    await tick();
-    expect(sent.slice(0, 2).map((f) => f.type)).toEqual(["subscribe", "video_enable"]);
-    expect(offers()).toEqual(["c"]);
-    await m.handle({ type: "video_participant_enabled", channel_id: "room", pubkey: "d" });
+    await m.handle({ type: "video_participant_enabled", channel_id: "room", pubkey: "c" });
     await m.handle({ type: "video_participant_enabled", channel_id: "other", pubkey: "e" });
-    expect(offers()).toEqual(["c", "d"]);
+    expect(cameras).toEqual([["a"], ["a", "c"]]);
+    expect(sent.map((f) => f.type)).toEqual(["subscribe", "video_enable"]);
+    expect(FakePeer.all).toHaveLength(0);
+    m.watch("nobody");
+    m.watch("a");
+    m.watch("a");
+    expect(requests()).toEqual([["a", true]]);
   });
 
-  it("answers an offer, and keeps a candidate that arrives on its heels", async () => {
+  it("watches with its own camera off, and keeps a candidate that arrives on the offer's heels", async () => {
     const { m, seen } = mesh("b");
-    m.enable(media("video"));
-    const offer = m.handle({ type: "video_offer_in", channel_id: "room", from_pubkey: "a", to_pubkey: "b", sdp: "theirs" });
-    const ice = m.handle({ type: "video_ice_in", channel_id: "room", from_pubkey: "a", to_pubkey: "b", candidate: '{"candidate":"x"}' });
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a"] });
+    m.watch("a");
+    const offer = m.handle(offered("a"));
+    const ice = m.handle({ type: "video_ice_in", channel_id: "room", from_pubkey: "a", to_pubkey: "b", candidate: '{"candidate":"x","camera":true}' });
     await Promise.all([offer, ice]);
     expect(sent.at(-1)).toEqual({ type: "video_answer", channel_id: "room", to_pubkey: "a", sdp: "answer" });
+    expect(last().sending).toEqual([]);
     expect(last().candidates).toEqual([{ candidate: "x" }]);
     last().dispatchEvent(Object.assign(new Event("track"), { streams: [media("video")] }));
     last().become("disconnected");
     expect(seen).toEqual(["+a"]);
     await m.handle({ type: "video_participant_disabled", channel_id: "room", pubkey: "a" });
     expect(seen).toEqual(["+a", "-a"]);
+    expect(last().closed).toBe(true);
   });
 
-  it("ignores an offer with its camera off or meant for someone else", async () => {
+  it("ignores an offer it did not ask for, or meant for someone else", async () => {
     const { m } = mesh("b");
-    await m.handle({ type: "video_offer_in", channel_id: "room", from_pubkey: "a", to_pubkey: "b", sdp: "x" });
-    m.enable(media("video"));
-    await m.handle({ type: "video_offer_in", channel_id: "room", from_pubkey: "a", to_pubkey: "z", sdp: "x" });
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a"] });
+    await m.handle(offered("a"));
+    m.watch("a");
+    await m.handle({ ...offered("a"), to_pubkey: "z" });
     expect(FakePeer.all).toHaveLength(0);
   });
 
-  it("turns its camera on again when the room is joined again", async () => {
-    const { m, seen } = mesh("a");
-    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["b"] });
+  it("sends its camera to whoever asks, only while it is on, until they stop or leave", async () => {
+    const { m } = mesh("b");
+    await m.handle(asked("a"));
+    expect(FakePeer.all).toHaveLength(0);
+    m.enable(media("video"));
+    await m.handle(asked("a"));
+    const first = last();
+    expect(first.sending).toHaveLength(1);
+    expect(sent.at(-1)).toEqual({ type: "video_offer", channel_id: "room", to_pubkey: "a", sdp: "offer" });
+    await m.handle(asked("a", false));
+    expect(first.closed).toBe(true);
+    await m.handle(asked("a"));
+    await m.handle({ type: "voice_participant_left", channel_id: "room", public_key: "a" });
+    expect(last().closed).toBe(true);
+  });
+
+  it("keeps the two connections apart when two people watch each other", async () => {
+    const { m, seen } = mesh("b");
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a"] });
+    m.enable(media("video"));
+    await m.handle(asked("a"));
+    m.watch("a");
+    await m.handle(offered("a"));
+    const [out, incoming] = FakePeer.all as [FakePeer, FakePeer];
+    await m.handle({ type: "video_answer_in", channel_id: "room", from_pubkey: "a", to_pubkey: "b", sdp: "ok" });
+    await m.handle({ type: "video_ice_in", channel_id: "room", from_pubkey: "a", to_pubkey: "b", candidate: '{"candidate":"v","camera":false}' });
+    await m.handle({ type: "video_ice_in", channel_id: "room", from_pubkey: "a", to_pubkey: "b", candidate: '{"candidate":"c","camera":true}' });
+    expect(out.candidates).toEqual([{ candidate: "v" }]);
+    expect(incoming.candidates).toEqual([{ candidate: "c" }]);
+    incoming.dispatchEvent(Object.assign(new Event("icecandidate"), { candidate: { toJSON: () => ({ candidate: "mine" }) } }));
+    expect(JSON.parse(sent.at(-1)!.candidate as string)).toEqual({ candidate: "mine", camera: false });
+    m.disable();
+    expect([out.closed, incoming.closed]).toEqual([true, false]);
+    m.unwatch("a");
+    expect(incoming.closed).toBe(true);
+    expect(requests()).toEqual([["a", true], ["a", false]]);
+    expect(seen).toEqual(["-a"]);
+  });
+
+  it("after a rejoin turns its camera on again and asks again for what it watched", async () => {
+    const { m, seen } = mesh("b");
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a", "c"] });
+    m.watch("a");
+    m.watch("c");
+    await m.handle(offered("a"));
     const cam = media("video");
     m.enable(cam);
-    await tick();
     sent.length = 0;
     await m.handle({ type: "voice_joined", channel_id: "room" });
-    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["b"] });
-    expect(seen).toEqual(["-b"]);
-    expect(sent.map((f) => f.type)).toEqual(["subscribe", "video_enable", "video_offer"]);
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a"] });
+    expect(seen).toEqual(["-a", "-c"]);
+    expect(sent.map((f) => f.type)).toEqual(["subscribe", "video_enable", "video_request"]);
+    expect(requests()).toEqual([["a", true]]);
     expect(cam.getTracks()[0]!.readyState).toBe("live");
   });
 
-  it("stays off after a rejoin when it was off", async () => {
-    const { m } = mesh("a");
-    await m.handle({ type: "voice_joined", channel_id: "room" });
-    expect(sent).toEqual([]);
+  it("a connection that fails can be asked for again", async () => {
+    const { m, seen } = mesh("b");
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a"] });
+    m.watch("a");
+    await m.handle(offered("a"));
+    last().become("failed");
+    expect(seen).toEqual(["-a"]);
+    m.watch("a");
+    expect(requests()).toEqual([["a", true], ["a", false], ["a", true]]);
   });
 
   it("turns the camera off when the hub refuses it, and says why", async () => {
@@ -249,21 +306,16 @@ describe("CameraMesh", () => {
     expect(refused).toHaveBeenCalledWith("not here");
   });
 
-  it("turning off stops the camera and keeps following the room", async () => {
-    const { m, seen } = mesh("a");
-    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["b"] });
-    const cam = media("video");
-    m.enable(cam);
-    await tick();
-    m.disable();
-    expect(cam.getTracks()[0]!.readyState).toBe("ended");
-    expect(sent.at(-1)).toEqual({ type: "video_disable", channel_id: "room" });
-    expect(seen).toEqual(["-b"]);
+  it("dispose closes everything once", async () => {
+    const { m } = mesh("b");
+    await m.handle({ type: "video_participants", channel_id: "room", pubkeys: ["a"] });
     m.enable(media("video"));
-    await tick();
-    expect(offers()).toEqual(["b", "b"]);
+    m.watch("a");
+    await m.handle(offered("a"));
     m.dispose();
     m.dispose();
-    expect(sent.filter((f) => f.type === "video_disable")).toHaveLength(2);
+    expect(last().closed).toBe(true);
+    expect(sent.filter((f) => f.type === "video_disable")).toHaveLength(1);
+    expect(requests().at(-1)).toEqual(["a", false]);
   });
 });

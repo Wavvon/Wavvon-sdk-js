@@ -365,9 +365,18 @@ export class WavvonClient {
     channelId: string,
     opts: Omit<JoinVoiceOptions, "stream"> & { grant?: AllianceVoiceGrant } = {},
   ): Promise<Voice> {
+    const { grant, ...joinOpts } = opts;
+    const visitor = await this.visitAllianceRoom(allianceId, channelId, grant);
+    return joinVoice(visitor, channelId, this.devices(), joinOpts);
+  }
+
+  /**
+   * A session with the hub that owns an ally's voice room, for that room only,
+   * without joining it: `connect()` it to watch the room's screen shares.
+   */
+  async visitAllianceRoom(allianceId: string, channelId: string, grant?: AllianceVoiceGrant): Promise<WavvonClient> {
     await this.requireCapability("voice.alliance");
-    const { grant: given, ...joinOpts } = opts;
-    const minted = given ?? (await this.mintAllianceVoiceGrant(allianceId, channelId));
+    const minted = grant ?? (await this.mintAllianceVoiceGrant(allianceId, channelId));
     const ownerUrl = minted.ownerHubUrl.replace(/\/+$/, "");
     // Ask before signing anything: a hub without alliance voice gets no login from us.
     const doFetch = this.opts.fetch ?? fetch;
@@ -376,7 +385,7 @@ export class WavvonClient {
     if (!((await res.json()) as HubInfo).capabilities?.includes("voice.alliance")) {
       throw new UnsupportedByHubError("voice.alliance");
     }
-    const visitor = new WavvonClient({
+    return new WavvonClient({
       hubUrl: ownerUrl,
       identity: this.identity,
       allianceVoiceGrant: minted.grant,
@@ -387,7 +396,6 @@ export class WavvonClient {
       retry: this.opts.retry,
       authAtFarm: this.opts.authAtFarm,
     });
-    return joinVoice(visitor, channelId, this.devices(), joinOpts);
   }
 
   /**

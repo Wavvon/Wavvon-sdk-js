@@ -311,6 +311,7 @@ events.on("screen_share_started", async (s) => {
 // Before joining the voice room: the hub lists the open cameras once, at join.
 const cameras = new CameraMesh(events, channelId, {
   publicKey,                                         // the key the hub seats you under
+  onCameras: (keys) => {},                           // whose camera is on: `cameras.watch(key)` opens one
   onStream: (key, stream) => {},
   onGone: (key) => {},
   onRefused: (message) => {},                        // the camera is already off again
@@ -320,10 +321,12 @@ cameras.enable(await navigator.mediaDevices.getUserMedia({ video: true }));
 
 `events` is the client's `EventStream`. A program that owns its socket passes a
 `send` function instead and feeds the hub's messages to `handle`. Screen shares go
-through the hub; cameras are peer to peer, and find each other through Google's
+through the hub; cameras are peer to peer, so opening one shows each side the
+other's address and happens only when a program calls `watch`. They need
+`voice.camera.request`, and find each other through Google's
 public STUN server unless you pass `iceServers`. A new socket holds none of the
-old one's shares and views: start them again after a reconnect. A camera comes back
-by itself once the room is joined again.
+old one's shares and views: start them again after a reconnect. A camera, and
+those you watch, come back by themselves once the room is joined again.
 
 ## Capabilities each feature needs
 

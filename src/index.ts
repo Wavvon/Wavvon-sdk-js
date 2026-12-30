@@ -151,6 +151,8 @@ export {
   recoveryRequestSigningBytes,
   recoveryVouchSigningBytes,
   recoveryWebAuthnChallenge,
+  policyHubAlone,
+  policyLocks,
   validateRecoveryPolicy,
   verifyFactorAttestation,
   verifyFactorProof,

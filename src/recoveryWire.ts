@@ -108,18 +108,19 @@ export function recoveryPolicyHash(p: RecoveryPolicy): string {
 }
 
 /**
- * The rules every hub applies on PUT and the SDK before signing: at least 2
- * guardians, K in `2..=guardians`, a wait of at least a day, well-formed
- * factor data, and no single home hub able to reach K alone (a hub produces
- * every TOTP attestation and its own admin factor by itself). Throws
- * `RecoveryPolicyError` with the reason.
+ * The rules every hub applies on PUT and the SDK before signing: at least 1
+ * guardian, K in `1..=guardians`, a wait of at least a day and well-formed
+ * factor data. Throws `RecoveryPolicyError` with the reason. What a policy
+ * allows but the user should know is in `recoveryPolicyWarnings`. A hub
+ * without the capability `recovery.simple` refuses fewer than 2 guardians, K = 1
+ * and a policy with `policyHubAlone`.
  */
 export function validateRecoveryPolicy(p: Omit<RecoveryPolicy, "signature">): void {
   const no = (m: string): never => {
     throw new RecoveryPolicyError(m);
   };
-  if (p.factors.length < 2) no("a policy needs at least 2 guardians");
-  if (!Number.isInteger(p.threshold) || p.threshold < 2 || p.threshold > p.factors.length) no("the threshold must be between 2 and the number of guardians");
+  if (!p.factors.length) no("a policy needs at least 1 guardian");
+  if (!Number.isInteger(p.threshold) || p.threshold < 1 || p.threshold > p.factors.length) no("the threshold must be between 1 and the number of guardians");
   if (p.wait_seconds < MIN_WAIT_SECONDS) no("the waiting period is at least one day");
   if (!p.home_hubs.length) no("a policy names at least one home hub");
   const hubs = new Set<string>();
@@ -166,26 +167,45 @@ export function validateRecoveryPolicy(p: Omit<RecoveryPolicy, "signature">): vo
         no(`unknown guardian kind ${String(f.kind)}`);
     }
   }
-  const totp = p.factors.filter((f) => f.kind === "totp").length;
-  for (const h of p.home_hubs) {
-    const ownAdmin = p.factors.filter((f) => f.kind === "admin" && f.admin_hub === h.hub_pubkey).length;
-    if (totp + ownAdmin >= p.threshold) no(`home hub ${h.url} could reach the threshold alone: add a recovery phrase, a passkey or a friend`);
-  }
 }
+
+type Guardians = Pick<RecoveryPolicy, "threshold" | "factors" | "home_hubs">;
+
+/** The first home hub that could prove `needed` guardians by itself: a hub produces every TOTP attestation and its own admin factors. */
+const hubProving = (p: Omit<Guardians, "threshold">, needed: number): PolicyHub | undefined =>
+  p.home_hubs.find((h) => p.factors.filter((f) => f.kind === "totp" || (f.kind === "admin" && f.admin_hub === h.hub_pubkey)).length >= needed);
+
+/** The home hub whose operator could complete a recovery alone, if any. Allowed: warn the user before signing. */
+export const policyHubAlone = (p: Guardians): PolicyHub | undefined => hubProving(p, p.threshold);
+
+/**
+ * Whether a recovery that proves every guardian can no longer be cancelled. Not
+ * with a single guardian, nor when one home hub could prove them all.
+ */
+export const policyLocks = (p: Omit<Guardians, "threshold">): boolean => p.factors.length >= 2 && !hubProving(p, p.factors.length);
 
 /** Where the user said a factor is kept (a password manager by name, "phone", "paper"...). Lives in the prefs blob. */
 export type FactorPlaces = Record<string, string | undefined>;
 
 export type PolicyWarning =
   | { kind: "same_place"; factorIds: string[]; place: string }
+  /** The hub could complete a recovery alone: `policyHubAlone`. */
+  | { kind: "hub_alone"; hub: PolicyHub }
+  /** Losing it leaves no recovery. */
+  | { kind: "single_guardian" }
+  /** The master can cancel every recovery, and so can whoever steals it: `policyLocks`. */
+  | { kind: "never_locks" }
+  /** Every recovery proves every guardian, so the master can never cancel one. */
   | { kind: "every_guardian_needed" };
 
 /**
  * The warnings the design shows at setup and on every change, never blocking:
- * factors kept in the same place, and K equal to the number of guardians (the
- * master could then never cancel a recovery).
+ * factors kept in the same place, a home hub that could recover the identity by
+ * itself, a single guardian, K equal to the number of guardians (the master
+ * could then never cancel a recovery), or guardians that never lock (whoever
+ * steals the master could cancel every recovery).
  */
-export function recoveryPolicyWarnings(p: Pick<RecoveryPolicy, "threshold" | "factors">, places: FactorPlaces = {}): PolicyWarning[] {
+export function recoveryPolicyWarnings(p: Guardians, places: FactorPlaces = {}): PolicyWarning[] {
   const out: PolicyWarning[] = [];
   const byPlace = new Map<string, string[]>();
   for (const f of p.factors) {
@@ -194,7 +214,11 @@ export function recoveryPolicyWarnings(p: Pick<RecoveryPolicy, "threshold" | "fa
     byPlace.set(place, [...(byPlace.get(place) ?? []), f.factor_id]);
   }
   for (const [place, ids] of byPlace) if (ids.length > 1) out.push({ kind: "same_place", factorIds: ids, place });
-  if (p.threshold === p.factors.length) out.push({ kind: "every_guardian_needed" });
+  const alone = policyHubAlone(p);
+  if (alone) out.push({ kind: "hub_alone", hub: alone });
+  if (p.factors.length === 1) out.push({ kind: "single_guardian" });
+  if (!policyLocks(p)) out.push({ kind: "never_locks" });
+  else if (p.threshold === p.factors.length) out.push({ kind: "every_guardian_needed" });
   return out;
 }
 

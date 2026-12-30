@@ -12,6 +12,9 @@ import {
   buildPairingOffer,
   buildRecoveryCancel,
   buildRecoveryPolicy,
+  validateRecoveryPolicy,
+  RecoveryPolicyError,
+  type Factor,
   buildRecoveryRequest,
   buildRevocation,
   buildSubkeyCert,
@@ -30,6 +33,8 @@ import {
   publicKeyOfSeed,
   recoveryCancelSigningBytes,
   recoveryEvidenceHash,
+  policyHubAlone,
+  policyLocks,
   recoveryPolicyHash,
   recoveryPolicySigningBytes,
   recoveryRequestHash,
@@ -224,6 +229,22 @@ describe.runIf(vectorsPresent)("identity control vectors (wire-vectors.json)", (
     expect(recoveryPolicyHash(p)).toBe(v.record_hash);
     const { signature, ...body } = p;
     expect(buildRecoveryPolicy(seedSigner(v.inputs.signer_seed), body).signature).toBe(signature);
+  });
+
+  it("recovery_policy_rules", () => {
+    const base = vectorPolicy();
+    const cases = vector("recovery_policy_rules").cases as { name: string; threshold: number; factors: Factor[]; valid: boolean; hub_alone?: string | null; locks?: boolean }[];
+    expect(cases.length).toBeGreaterThan(0);
+    for (const c of cases) {
+      const p = { ...base, threshold: c.threshold, factors: c.factors };
+      if (!c.valid) {
+        expect(() => validateRecoveryPolicy(p), c.name).toThrow(RecoveryPolicyError);
+        continue;
+      }
+      expect(() => validateRecoveryPolicy(p), c.name).not.toThrow();
+      expect(policyHubAlone(p)?.url ?? null, c.name).toBe(c.hub_alone);
+      expect(policyLocks(p), c.name).toBe(c.locks);
+    }
   });
 
   it("recovery_request and its WebAuthn challenge", () => {

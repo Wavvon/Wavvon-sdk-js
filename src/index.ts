@@ -284,6 +284,7 @@ export {
   type RecoveryLookupHit,
   type RecoveryStart,
   type EarlierRecoveryPolicy,
+  recoveryCancellable,
   type RecoveryRequestView,
   type RegisteredPasskey,
   type StartRecoveryOptions,

@@ -176,6 +176,8 @@ export interface RecoveryRequestView {
   locked: boolean;
   /** The policy was replaced since: every guardian is needed. Absent on a hub without `recovery.anchored`. */
   earlier?: boolean;
+  /** The master may still cancel it. Absent on a hub without `recovery.simple`, where it is `!locked && !earlier`: use `recoveryCancellable`. */
+  cancellable?: boolean;
   /** How many guardians this request needs. */
   threshold: number;
   factor_count: number;
@@ -189,6 +191,10 @@ export interface RecoveryRequestView {
   /** Present once the running hub vouched. */
   proofs?: FactorProof[] | null;
 }
+
+/** Whether the master may still cancel this request, on any hub. */
+export const recoveryCancellable = (v: Pick<RecoveryRequestView, "state" | "locked" | "earlier" | "cancellable">): boolean =>
+  v.cancellable ?? (v.state === "open" && !v.locked && !v.earlier);
 
 /** The open requests a hub holds for an identity (at most three). */
 export async function listRecoveryRequests(hub: HubTarget, identityId: string, opts?: HubCallOptions): Promise<RecoveryRequestView[]> {

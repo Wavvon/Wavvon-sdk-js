@@ -266,6 +266,7 @@ export {
   putRecoveryPolicy,
   putRecoveryFriends,
   replicateRecoveryTotp,
+  dropRecoveryTotp,
   startPasskeyLookup,
   startPasskeyRegistration,
   startRecovery,

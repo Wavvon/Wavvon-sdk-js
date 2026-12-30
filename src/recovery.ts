@@ -648,6 +648,12 @@ export async function replicateRecoveryTotp(client: WavvonClient, identityId: st
   return ok(await client.rest.POST("/identity/{pubkey}/recovery/totp/{factor_id}/replicate", { params: { path: { pubkey: identityId, factor_id: factorId } } })) as TotpStatus;
 }
 
+/** Takes back an enrolment, confirmed or not, that no policy names: a setup the user dropped. The hub
+ *  tells the other home hubs, and refuses while a recovery can still ask for the code. */
+export async function dropRecoveryTotp(client: WavvonClient, identityId: string, factorId: string): Promise<void> {
+  ok(await client.rest.DELETE("/identity/{pubkey}/recovery/totp/{factor_id}", { params: { path: { pubkey: identityId, factor_id: factorId } } }));
+}
+
 /** A TOTP factor for the policy. */
 export function totpFactor(factorId: string): Factor {
   return { factor_id: factorId, kind: "totp", admin_hub: null, public_data: [] };

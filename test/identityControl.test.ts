@@ -196,23 +196,27 @@ describe("recovery policy rules", () => {
   const base = { identity_id: "aa".repeat(32), control_seq: 0, sequence: 1, issued_at: 1 };
   const two = () => policyBody([RecoveryPhrase.generate(), RecoveryPhrase.generate()]);
 
-  it("needs 2 guardians, 2 <= K <= guardians, a day's wait", () => {
+  it("needs a guardian, 1 <= K <= guardians, a day's wait", () => {
     expect(() => validateRecoveryPolicy({ ...base, ...two() })).not.toThrow();
     const one = policyBody([RecoveryPhrase.generate()], 1);
-    expect(() => validateRecoveryPolicy({ ...base, ...one })).toThrow(RecoveryPolicyError);
+    expect(() => validateRecoveryPolicy({ ...base, ...one })).not.toThrow();
+    expect(() => validateRecoveryPolicy({ ...base, ...one, factors: [] })).toThrow(RecoveryPolicyError);
     expect(() => validateRecoveryPolicy({ ...base, ...two(), threshold: 3 })).toThrow(/threshold/);
-    expect(() => validateRecoveryPolicy({ ...base, ...two(), threshold: 1 })).toThrow(/threshold/);
+    expect(() => validateRecoveryPolicy({ ...base, ...two(), threshold: 0 })).toThrow(/threshold/);
     expect(() => validateRecoveryPolicy({ ...base, ...two(), wait_seconds: 3600 })).toThrow(/one day/);
   });
 
-  it("refuses a policy one home hub could satisfy alone", () => {
+  it("allows a policy one home hub could satisfy alone, and warns", () => {
     const p = { ...base, ...two() };
     const totpAndAdmin = { ...p, factors: [totpFactor("t1"), { factor_id: "adm", kind: "admin" as const, admin_hub: hubA.publicKey, public_data: [] }] };
-    expect(() => validateRecoveryPolicy(totpAndAdmin)).toThrow(/reach the threshold alone/);
+    expect(() => validateRecoveryPolicy(totpAndAdmin)).not.toThrow();
+    expect(recoveryPolicyWarnings(totpAndAdmin)).toEqual([{ kind: "hub_alone", hub: p.home_hubs[0] }, { kind: "never_locks" }]);
     const twoTotp = { ...p, factors: [totpFactor("t1"), totpFactor("t2")] };
-    expect(() => validateRecoveryPolicy(twoTotp)).toThrow(/alone/);
+    expect(recoveryPolicyWarnings(twoTotp)).toEqual([{ kind: "hub_alone", hub: p.home_hubs[0] }, { kind: "never_locks" }]);
+    const lone = { ...p, threshold: 1, factors: [RecoveryPhrase.generate().factor("ph")] };
+    expect(recoveryPolicyWarnings(lone)).toEqual([{ kind: "single_guardian" }, { kind: "never_locks" }]);
     const mixed = { ...p, factors: [totpFactor("t1"), RecoveryPhrase.generate().factor("ph")] };
-    expect(() => validateRecoveryPolicy(mixed)).not.toThrow();
+    expect(recoveryPolicyWarnings(mixed)).toEqual([{ kind: "every_guardian_needed" }]);
   });
 
   it("warns, without blocking, about factors kept together and about K equal to the guardians", () => {

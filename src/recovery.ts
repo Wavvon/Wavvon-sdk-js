@@ -176,6 +176,8 @@ export interface RecoveryRequestView {
   locked: boolean;
   /** The policy was replaced since: every guardian is needed. Absent on a hub without `recovery.anchored`. */
   earlier?: boolean;
+  /** The master may still cancel it. Absent on a hub without `recovery.simple`, where it is `!locked && !earlier`: use `recoveryCancellable`. */
+  cancellable?: boolean;
   /** How many guardians this request needs. */
   threshold: number;
   factor_count: number;
@@ -189,6 +191,10 @@ export interface RecoveryRequestView {
   /** Present once the running hub vouched. */
   proofs?: FactorProof[] | null;
 }
+
+/** Whether the master may still cancel this request, on any hub. */
+export const recoveryCancellable = (v: Pick<RecoveryRequestView, "state" | "locked" | "earlier" | "cancellable">): boolean =>
+  v.cancellable ?? (v.state === "open" && !v.locked && !v.earlier);
 
 /** The open requests a hub holds for an identity (at most three). */
 export async function listRecoveryRequests(hub: HubTarget, identityId: string, opts?: HubCallOptions): Promise<RecoveryRequestView[]> {
@@ -640,6 +646,12 @@ export async function confirmRecoveryTotp(client: WavvonClient, identityId: stri
 /** Copies the secret again to home hubs that lack it (one was down, or was added later). */
 export async function replicateRecoveryTotp(client: WavvonClient, identityId: string, factorId: string): Promise<TotpStatus> {
   return ok(await client.rest.POST("/identity/{pubkey}/recovery/totp/{factor_id}/replicate", { params: { path: { pubkey: identityId, factor_id: factorId } } })) as TotpStatus;
+}
+
+/** Takes back an enrolment, confirmed or not, that no policy names: a setup the user dropped. The hub
+ *  tells the other home hubs, and refuses while a recovery can still ask for the code. */
+export async function dropRecoveryTotp(client: WavvonClient, identityId: string, factorId: string): Promise<void> {
+  ok(await client.rest.DELETE("/identity/{pubkey}/recovery/totp/{factor_id}", { params: { path: { pubkey: identityId, factor_id: factorId } } }));
 }
 
 /** A TOTP factor for the policy. */
